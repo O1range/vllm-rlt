@@ -1463,6 +1463,9 @@ def _build_qwen4_loop_classes(
     model_attr = f"{base_prefix}Model"
 
     class _LoopedQwen4ForConditionalGeneration(ForConditionalGenerationBase):
+        rlt_loop_ops = True
+        rlt_partition_core_variants = False
+
         def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
             # Swap vq4's language-model symbol during super().__init__ so the VLM
             # base builds its vision tower + _LoopedQwen4ForCausalLM ONCE with
