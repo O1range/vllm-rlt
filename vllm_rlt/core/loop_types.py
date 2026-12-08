@@ -26,6 +26,18 @@ class LoopLayout:
     @classmethod
     def from_model_config(cls, model_config) -> "LoopLayout":
         text = model_config.hf_text_config
+        if text.model_type in {
+            "qwen4_moe",
+            "qwen4_moe_text",
+            "qwen4_exp",
+            "qwen4_exp_text",
+        } and int(getattr(text, "num_hidden_layers", 0)) == 40:
+            return cls(
+                int(getattr(text, "rlt_num_loop_passes", 3)),
+                True,
+                True,
+                False,
+            )
         if text.model_type == "ouro":
             return cls(text.total_ut_steps, False, False, True, early_exit=True)
         if text.model_type == "dory":

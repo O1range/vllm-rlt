@@ -1,0 +1,36 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from vllm_rlt.core.loop_types import LoopLayout
+
+
+def test_qwen4_loop_layout_uses_fixed_three_pass_geometry():
+    text = SimpleNamespace(
+        model_type="qwen4_moe_text",
+        num_hidden_layers=40,
+    )
+    layout = LoopLayout.from_model_config(SimpleNamespace(hf_text_config=text))
+
+    assert layout.num_loops == 3
+    assert layout.has_prelude and layout.has_coda
+    assert not layout.variable_depth
+
+
+def test_looped_qwen4_adapter_metadata_matches_model_geometry():
+    metadata_path = Path("/data/disk/lh/models/Looped-Qwen4-35B-A3B/ckpt_best_alesha_v3.json")
+    if not metadata_path.is_file():
+        pytest.skip("Looped Qwen4 adapter is not downloaded")
+
+    metadata = json.loads(metadata_path.read_text())
+    loop_config = metadata["loop_config"]
+
+    assert (loop_config["core_start"], loop_config["core_end"]) == (12, 28)
+    assert loop_config["num_passes"] == 3
+    assert loop_config["hc_count"] == 4
+    assert loop_config["mixer_layers"] == [15, 19, 23, 27]
+    assert metadata["num_tensors"] == 46
