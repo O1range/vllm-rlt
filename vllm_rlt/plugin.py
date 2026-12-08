@@ -61,13 +61,6 @@ def register() -> None:
     )
     ModelRegistry.register_model("OuroForCausalLM", "vllm_rlt.models.ouro:LoopOuroForCausalLM")
     ModelRegistry.register_model("DoryForCausalLM", "vllm_rlt.models.dory:LoopDoryForCausalLM")
-    try:
-        # vLLM-Ascend's Qwen4 bridge is intentionally imported before class
-        # construction. It patches the upstream Qwen4Exp module so cloned
-        # loop-pass shells keep Ascend QSA/GDN/PLE owners.
-        import vllm_ascend.patch.platform.patch_qwen4_moe_config  # noqa: F401
-    except (ImportError, ModuleNotFoundError):
-        pass
     ModelRegistry.register_model(
         "LoopedQwen4MoeForCausalLM",
         "vllm_rlt.models.qwen4:LoopedQwen4MoeForCausalLM",
