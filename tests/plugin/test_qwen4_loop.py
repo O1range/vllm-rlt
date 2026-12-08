@@ -34,3 +34,13 @@ def test_looped_qwen4_adapter_metadata_matches_model_geometry():
     assert loop_config["hc_count"] == 4
     assert loop_config["mixer_layers"] == [15, 19, 23, 27]
     assert metadata["num_tensors"] == 46
+
+
+def test_release_vllm_qwen4_moe_config_bridge():
+    pytest.importorskip("vllm")
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
+
+    from vllm_rlt.plugin import _register_qwen4_moe_config_bridge
+
+    _register_qwen4_moe_config_bridge()
+    assert "Qwen4MoeForConditionalGeneration" in MODELS_CONFIG_MAP
