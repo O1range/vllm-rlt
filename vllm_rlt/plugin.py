@@ -1,12 +1,60 @@
 """vLLM general plugin entry point."""
 
 
+def _register_qwen4_moe_config_bridge() -> None:
+    """Map release vLLM's Qwen4 MoE config onto its Qwen4Exp parser.
+
+    vLLM-Ascend carries the same bridge in its Qwen4 compatibility patch, but
+    importing that platform patch also imports serving-only dependencies. Keep
+    this small config registration local so model loading works before the
+    optional Ascend patch package is initialized.
+    """
+
+    try:
+        import transformers
+        from transformers import CONFIG_MAPPING
+        from vllm.model_executor.models.config import (
+            MODELS_CONFIG_MAP,
+            Qwen4ExpForConditionalGenerationConfig,
+        )
+        from vllm.transformers_utils.config import _CONFIG_REGISTRY
+    except (ImportError, AttributeError):
+        return
+
+    architecture = "Qwen4MoeForConditionalGeneration"
+    qwen4_model_type = "qwen4_moe"
+    if architecture in MODELS_CONFIG_MAP:
+        return
+    qwen4_exp_config = getattr(transformers, "Qwen4ExpConfig", None)
+    if qwen4_exp_config is None:
+        return
+
+    class Qwen4MoeConfigAdapter(qwen4_exp_config):
+        model_type = qwen4_model_type
+
+        @classmethod
+        def from_dict(cls, config_dict, **kwargs):
+            normalized = dict(config_dict)
+            for section in ("text", "vision"):
+                key = f"{section}_config"
+                value = normalized.get(key)
+                if isinstance(value, dict):
+                    normalized[key] = {**value, "model_type": f"qwen4_exp_{section}"}
+            normalized["model_type"] = "qwen4_exp"
+            return qwen4_exp_config.from_dict(normalized, **kwargs)
+
+    if qwen4_model_type not in CONFIG_MAPPING and qwen4_model_type not in _CONFIG_REGISTRY:
+        _CONFIG_REGISTRY[qwen4_model_type] = Qwen4MoeConfigAdapter
+    MODELS_CONFIG_MAP[architecture] = Qwen4ExpForConditionalGenerationConfig
+
+
 def register() -> None:
     from vllm.model_executor.models import ModelRegistry
 
     from vllm_rlt.compat.request_patch import replace_request_class
 
     replace_request_class()
+    _register_qwen4_moe_config_bridge()
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",
