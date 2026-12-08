@@ -75,4 +75,14 @@ def apply_runtime_args(args: Namespace) -> None:
             else "vllm_rlt.core.scheduler.LoopScheduler"
         )
     if args.worker_cls == "auto":
-        args.worker_cls = "vllm_rlt.worker.gpu_worker.LoopWorker"
+        # Ascend's worker owns NPU device setup, hybrid KV-cache planning, and
+        # the Ascend model state.  The RLT worker subclasses it so selecting an
+        # NPU does not accidentally enter the CUDA-only worker lifecycle.
+        from vllm.platforms import current_platform
+
+        worker_name = (
+            "AscendLoopWorker"
+            if current_platform.device_type == "npu"
+            else "LoopWorker"
+        )
+        args.worker_cls = f"vllm_rlt.worker.gpu_worker.{worker_name}"

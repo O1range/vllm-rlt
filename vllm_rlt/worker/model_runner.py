@@ -683,3 +683,27 @@ class LoopModelRunner(GPUModelRunner):
             query_start_loc,
             draft_tokens,
         )
+
+
+def get_loop_model_runner_cls(device_type: str) -> type[GPUModelRunner]:
+    """Return the loop runner that preserves the selected vLLM backend.
+
+    Ascend's V1 worker owns device setup, KV-cache planning, and the NPU model
+    state in ``NPUModelRunner``.  The loop methods are a thin orchestration
+    layer over that runner, so the Ascend class must be the next base in the
+    MRO instead of bypassing it with the generic GPU runner.
+    """
+    if device_type != "npu":
+        return LoopModelRunner
+
+    try:
+        from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+    except ImportError as exc:
+        raise RuntimeError(
+            "Looped Qwen4 on Ascend requires the vLLM-Ascend NPU model runner"
+        ) from exc
+
+    class AscendLoopModelRunner(LoopModelRunner, NPUModelRunner):
+        pass
+
+    return AscendLoopModelRunner

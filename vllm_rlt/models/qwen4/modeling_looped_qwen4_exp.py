@@ -502,6 +502,8 @@ def _build_qwen4_loop_classes(
         rlt_partition_core_variants = False
 
         def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+            _patch_ascend_router_gate()
+            _patch_ascend_moe_router()
             check_vllm_loop_compilation_config(vllm_config, model_cls_name)
             tp_size = get_tensor_model_parallel_world_size()
             if tp_size > 1 and looped_prefix != "LoopedQwen4Moe":
@@ -1470,19 +1472,31 @@ def _build_qwen4_loop_classes(
             # Swap vq4's language-model symbol during super().__init__ so the VLM
             # base builds its vision tower + _LoopedQwen4ForCausalLM ONCE with
             # zero duplicate static_forward_context layer prefixes!
-            had_causal = hasattr(vq4_module, causal_attr)
-            orig_causal = getattr(vq4_module, causal_attr, None)
-            orig_model = getattr(vq4_module, model_attr)
-            setattr(vq4_module, causal_attr, _LoopedQwen4ForCausalLM)
-            setattr(vq4_module, model_attr, _LoopedQwen4Model)
+            swap_modules = [vq4_module]
+            upstream_module = getattr(vq4_module, "_rlt_upstream_module", None)
+            if upstream_module is not None and upstream_module not in swap_modules:
+                swap_modules.append(upstream_module)
+            originals = [
+                (
+                    module,
+                    hasattr(module, causal_attr),
+                    getattr(module, causal_attr, None),
+                    getattr(module, model_attr),
+                )
+                for module in swap_modules
+            ]
+            for module in swap_modules:
+                setattr(module, causal_attr, _LoopedQwen4ForCausalLM)
+                setattr(module, model_attr, _LoopedQwen4Model)
             try:
                 super().__init__(vllm_config=vllm_config, prefix=prefix)
             finally:
-                setattr(vq4_module, model_attr, orig_model)
-                if had_causal:
-                    setattr(vq4_module, causal_attr, orig_causal)
-                elif hasattr(vq4_module, causal_attr):
-                    delattr(vq4_module, causal_attr)
+                for module, had_causal, orig_causal, orig_model in originals:
+                    setattr(module, model_attr, orig_model)
+                    if had_causal:
+                        setattr(module, causal_attr, orig_causal)
+                    elif hasattr(module, causal_attr):
+                        delattr(module, causal_attr)
 
             if not isinstance(getattr(self, "language_model", None), _LoopedQwen4ForCausalLM):
                 with self._mark_language_model(vllm_config):
@@ -1524,6 +1538,93 @@ def _build_qwen4_loop_classes(
     )
 
 
+def _patch_ascend_router_gate() -> None:
+    """Use the NPU matmul path when CANN lacks ``mm(out_dtype=...)``.
+
+    The vLLM-Ascend router fast path expresses BF16-to-FP32 accumulation as
+    ``torch.mm(..., out_dtype=torch.float32)``. CANN 8.5.x exposes the
+    overload in dispatch but returns ``161002`` for this Qwen4 router shape.
+    ``torch.matmul(...).float()`` uses the same NPU GEMM backend and preserves
+    the router's FP32 output contract.
+    """
+    import importlib
+
+    try:
+        gate_module = importlib.import_module("vllm_ascend.ops.fused_moe.gate_linear")
+        gate_cls = gate_module.AscendGateLinear
+    except (ImportError, AttributeError):
+        return
+    if getattr(gate_cls, "_rlt_router_gate_patched", False):
+        return
+
+    original_forward = gate_cls.forward
+
+    def forward(self, x):
+        if (
+            self.weight.dtype == torch.bfloat16
+            and x.dtype == torch.bfloat16
+            and self.out_dtype == torch.float32
+            and self.bias is None
+        ):
+            output = torch.matmul(x, self.weight.t()).to(torch.float32)
+            return output if not self.return_bias else (output, None)
+        return original_forward(self, x)
+
+    gate_cls.forward = forward
+    gate_cls._rlt_router_gate_patched = True
+
+
+def _patch_ascend_moe_router() -> None:
+    """Fallback Qwen4 top-k routing when CANN lacks ``renorm=1``.
+
+    CANN 8.5.2's ``npu_moe_gating_top_k`` accepts the Qwen4 expert shape but
+    rejects the requested renormalization flag. The Qwen4 route has no expert
+    groups or correction bias, so the equivalent softmax/sigmoid and top-k
+    sequence can run directly on the same NPU tensors.
+    """
+    import importlib
+
+    try:
+        router_module = importlib.import_module(
+            "vllm_ascend.ops.fused_moe.router.fused_topk_router"
+        )
+        router_cls = router_module.AscendFusedTopKRouter
+    except (ImportError, AttributeError):
+        return
+    if getattr(router_cls, "_rlt_native_topk_patched", False):
+        return
+    original_compute = router_cls._compute_native_routing
+
+    def compute(self, hidden_states, router_logits, indices_type, *, input_ids=None):
+        if (
+            self.e_score_correction_bias is None
+            and self.num_expert_group in (None, 1)
+            and self.topk_group in (None, 1)
+            and self.scoring_func in ("softmax", "sigmoid")
+            and not self._use_gating_top_k_with_map
+        ):
+            scores = router_logits.float()
+            if self.scoring_func == "softmax":
+                scores = torch.softmax(scores, dim=-1)
+            else:
+                scores = torch.sigmoid(scores)
+            topk_weights, topk_ids = torch.topk(scores, self.top_k, dim=-1)
+            if self.renormalize:
+                topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(
+                    torch.finfo(topk_weights.dtype).tiny
+                )
+            if self.routed_scaling_factor != 1.0:
+                topk_weights = topk_weights * self.routed_scaling_factor
+            target_dtype = torch.int32 if indices_type is None else indices_type
+            return topk_weights, topk_ids.to(target_dtype)
+        return original_compute(
+            self, hidden_states, router_logits, indices_type, input_ids=input_ids
+        )
+
+    router_cls._compute_native_routing = compute
+    router_cls._rlt_native_topk_patched = True
+
+
 def _resolve_vq4_module(*, prefer_moe: bool = False) -> Tuple[Any, str]:
     """Locate the active vLLM Qwen4 implementation across vLLM releases:
     - ``vllm >= 0.34.x`` (`vllm/vllm-openai:qwen4`): ``vllm.models.qwen4_exp.{nvidia,amd}.model``
@@ -1538,6 +1639,9 @@ def _resolve_vq4_module(*, prefer_moe: bool = False) -> Tuple[Any, str]:
     try:
         ascend_module = importlib.import_module("vllm_ascend.models.qwen4_exp.model")
         upstream_module = importlib.import_module("vllm.models.qwen4_exp.amd.model")
+        _patch_ascend_router_gate()
+        _patch_ascend_moe_router()
+        ascend_module._rlt_upstream_module = upstream_module
         # The Ascend wrapper keeps the upstream DecoderLayer implementation
         # after replacing its device-specific globals. Expose the expected
         # Qwen4Exp names through the wrapper so generated loop classes inherit
