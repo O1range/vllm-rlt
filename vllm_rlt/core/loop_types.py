@@ -1,5 +1,6 @@
 """Work units exchanged between the loop scheduler and the model runner."""
 
+import os
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -32,8 +33,17 @@ class LoopLayout:
             "qwen4_exp",
             "qwen4_exp_text",
         } and int(getattr(text, "num_hidden_layers", 0)) == 40:
+            control_t1 = os.environ.get("VLLM_LOOPED_CONTROL_T1", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+            configured_passes = int(getattr(text, "rlt_num_loop_passes", 3))
+            env_passes = os.environ.get("VLLM_LOOPED_NUM_PASSES", "").strip()
+            num_passes = 1 if control_t1 else int(env_passes) if env_passes else configured_passes
             return cls(
-                int(getattr(text, "rlt_num_loop_passes", 3)),
+                num_passes,
                 True,
                 True,
                 False,
