@@ -133,6 +133,8 @@ and `npu_moe_gating_top_k(..., renorm=1)` returned the expected top-k tensors.
 - The first fixed-loop Eager request completed on TP2 and returned four streamed
   tokens with `finish_reason=length`. A second request completed through the
   already compiled QSA/GBSA path.
+- The native vLLM-Ascend control with the same container, TP2, Eager, and
+  request limits also reached engine ready and returned four streamed tokens.
 - The `query_start_loc` bridge hides vLLM-Ascend's extra FIA padding element
   when the loop runner uses the upstream eager input builder. The Coda path
   preserves the final block output and injection and calls Ascend's native
