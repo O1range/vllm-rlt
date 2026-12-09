@@ -139,5 +139,20 @@ and `npu_moe_gating_top_k(..., renorm=1)` returned the expected top-k tensors.
   when the loop runner uses the upstream eager input builder. The Coda path
   preserves the final block output and injection and calls Ascend's native
   `combine_and_mix` interface.
-- HuggingFace/reference numerical parity, T=1/T=2 controls, ACLGraph, async
-  scheduling, and W1-W7 benchmark results remain pending.
+
+### Ascend stateful-attention execution
+
+Qwen4's GDN and QSA state must be updated by one native model forward. The
+Ascend adapter therefore executes the complete fixed loop in the first logical
+Prelude receipt and carries its hidden result through the scheduler's Core and
+Coda receipts. This preserves the native vLLM-Ascend metadata, KV cache, PLE,
+and Mamba state path. The mode is selected automatically on NPU. Set
+`VLLM_LOOPED_ASCEND_STAGED=1` only when debugging the experimental split path.
+
+With `VLLM_LOOPED_CKPT=none`, the native-state path is greedy-identical to the
+native vLLM-Ascend server for both `T=1` and fixed `T=3`. The split path is
+kept for comparison and currently fails this identity check because its
+stateful GDN/QSA updates occur across separate physical forwards.
+
+- Independent HuggingFace/reference logit dumps, ACLGraph, async scheduling,
+  and W1-W7 benchmark results remain pending.

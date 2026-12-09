@@ -797,9 +797,26 @@ class LoopInputBuilder:
     def prepare_attn(
         self, runner: LoopModelRunner, input_batch: InputBatch
     ) -> tuple[tuple[torch.Tensor, ...], torch.Tensor]:
+        # vLLM-Ascend's runner owns the backend-specific block/slot mapping
+        # path and may use NPU-side metadata in addition to the generic GPU
+        # tensors.  Keep this dispatch aligned with _prepare_inputs_impl so a
+        # loop step cannot silently fall back to the CUDA runner's attention
+        # preparation.
+        try:
+            from vllm_ascend.worker.v2.model_runner import NPUModelRunner
+        except ImportError:
+            npu_runner = None
+        else:
+            npu_runner = NPUModelRunner
+
+        prepare_attn = (
+            npu_runner.prepare_attn
+            if npu_runner is not None and isinstance(runner, npu_runner)
+            else GPUModelRunner.prepare_attn
+        )
         prepared = self.prepared_batch
         if prepared is None or prepared.input_batch is not input_batch:
-            return GPUModelRunner.prepare_attn(runner, input_batch)
+            return prepare_attn(runner, input_batch)
         if prepared.attn_inputs is None:
             if prepared.decode_slots_prepared:
                 tables = runner.block_tables
@@ -812,7 +829,7 @@ class LoopInputBuilder:
                     tables.slot_mappings[:, : input_batch.num_tokens_after_padding],
                 )
             else:
-                prepared.attn_inputs = GPUModelRunner.prepare_attn(runner, input_batch)
+                prepared.attn_inputs = prepare_attn(runner, input_batch)
         return prepared.attn_inputs
 
     def clear_prepared_batch(self) -> None:

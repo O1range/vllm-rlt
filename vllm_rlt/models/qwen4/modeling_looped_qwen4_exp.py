@@ -21,6 +21,7 @@ from __future__ import annotations
 import gc
 import inspect
 import math
+import os
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
@@ -616,6 +617,24 @@ def _build_qwen4_loop_classes(
             self._layer_fwd_params = set(inspect.signature(self.layers[0].forward).parameters)
             self._base_fwd_params = frozenset(inspect.signature(BaseModelCls.forward).parameters)
             self._uses_deferred_hc = "prev_block_output" in self._layer_fwd_params
+            staged_override = os.environ.get("VLLM_LOOPED_ASCEND_STAGED", "").strip().lower()
+            full_override = os.environ.get("VLLM_LOOPED_ASCEND_FULL_FORWARD", "").strip().lower()
+            if staged_override in ("1", "true", "yes", "on"):
+                self._ascend_full_forward = False
+            elif full_override:
+                self._ascend_full_forward = full_override in ("1", "true", "yes", "on")
+            else:
+                try:
+                    from vllm.platforms import current_platform
+
+                    self._ascend_full_forward = current_platform.device_type == "npu"
+                except (ImportError, AttributeError):
+                    self._ascend_full_forward = False
+            if self._ascend_full_forward:
+                logger.info(
+                    "%s uses native-state full forward on Ascend for stateful Qwen4 attention",
+                    model_cls_name,
+                )
 
         def _call_layer(
             self,
@@ -923,15 +942,18 @@ def _build_qwen4_loop_classes(
                 )
             T = self.loop_cfg.num_passes
             if T <= 1:
-                sup_params = self._base_fwd_params
                 fwd_kw: dict[str, Any] = {}
-                if ple_input_ids is not None and "ple_input_ids" in sup_params:
+                # AscendQwen4ExpModel.forward exposes these model-state inputs
+                # through **kwargs before forwarding to the AMD implementation.
+                # Filtering against its wrapper signature drops PLE/QSA state
+                # during the T=1 control path.
+                if ple_input_ids is not None:
                     fwd_kw["ple_input_ids"] = ple_input_ids
-                if query_start_loc is not None and "query_start_loc" in sup_params:
+                if query_start_loc is not None:
                     fwd_kw["query_start_loc"] = query_start_loc
-                if ngram_context is not None and "ngram_context" in sup_params:
+                if ngram_context is not None:
                     fwd_kw["ngram_context"] = ngram_context
-                if deepstack_input_embeds is not None and "deepstack_input_embeds" in sup_params:
+                if deepstack_input_embeds is not None:
                     fwd_kw["deepstack_input_embeds"] = deepstack_input_embeds
                 return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds, **fwd_kw)
 
@@ -1207,6 +1229,64 @@ def _build_qwen4_loop_classes(
                 )
             return hidden_states
 
+        def _forward_rlt_full_step(
+            self,
+            step,
+            input_ids: torch.Tensor | None,
+            positions: torch.Tensor,
+            inputs_embeds: torch.Tensor | None,
+            *,
+            ple_input_ids: torch.Tensor | None,
+            query_start_loc: torch.Tensor | None,
+            ngram_context: torch.Tensor | None,
+        ) -> torch.Tensor:
+            """Run the complete loop in one backend forward and carry its result.
+
+            Ascend's Qwen4 GDN/QSA state is prepared for a complete model
+            forward.  Keeping the scheduler's logical Prelude/Core/Coda
+            receipts while materializing all layers in the first receipt lets
+            the native model-state path own the stateful attention update.
+            Later receipts only move the already computed row state.
+            """
+            spans = step.ordered_spans or step.spans
+            if step.op is LoopOp.PRELUDE:
+                token = loop_execution.set(None)
+                try:
+                    hidden_states = self.forward(
+                        input_ids,
+                        positions,
+                        inputs_embeds=inputs_embeds,
+                        ple_input_ids=ple_input_ids,
+                        query_start_loc=query_start_loc,
+                        ngram_context=ngram_context,
+                    )
+                finally:
+                    loop_execution.reset(token)
+                if not isinstance(hidden_states, torch.Tensor):
+                    raise RuntimeError("Qwen4 full-step execution returned intermediate tensors")
+                rows = self._split_rlt_rows(hidden_states, spans)
+                for span, row in zip(spans, rows, strict=True):
+                    step.states_by_request.setdefault(span.request_id, {})[span.token_start] = {
+                        "hidden": row,
+                    }
+                return hidden_states
+
+            if step.op is LoopOp.CORE:
+                for span in spans:
+                    state = step.states_by_request[span.request_id].pop(span.token_start)
+                    step.states_by_request[span.request_id][span.token_start] = state
+                return self._join_rlt_rows(
+                    [step.states_by_request[span.request_id][span.token_start]["hidden"] for span in spans]
+                )
+
+            if step.op is LoopOp.CODA:
+                rows = [
+                    step.states_by_request[span.request_id].pop(span.token_start)["hidden"]
+                    for span in spans
+                ]
+                return self._join_rlt_rows(rows)
+            raise ValueError(f"unsupported Qwen4 RLT execution op {step.op!r}")
+
         def _forward_rlt_step(
             self,
             step,
@@ -1218,6 +1298,16 @@ def _build_qwen4_loop_classes(
             query_start_loc: torch.Tensor | None,
             ngram_context: torch.Tensor | None,
         ) -> torch.Tensor:
+            if self._ascend_full_forward:
+                return self._forward_rlt_full_step(
+                    step,
+                    input_ids,
+                    positions,
+                    inputs_embeds,
+                    ple_input_ids=ple_input_ids,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                )
             spans = step.ordered_spans or step.spans
             if not spans:
                 raise ValueError("Qwen4 RLT execution requires at least one span")
@@ -1228,14 +1318,37 @@ def _build_qwen4_loop_classes(
                 hidden_states = inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
                 if hidden_states.shape[-1] == int(self.config.hidden_size):
                     hidden_states = torch.cat([hidden_states] * hc_count, dim=-1)
-                hidden_states = self._run_rlt_layers(
-                    self.layers[:cs],
-                    hidden_states,
-                    positions,
-                    input_ids=ple_input_ids if ple_input_ids is not None else input_ids,
-                    query_start_loc=query_start_loc,
-                    ngram_context=ngram_context,
-                )
+                # The native Qwen4 forward prefetches PLE/GDN metadata for the
+                # first layer and for every subsequent prelude layer.  A split
+                # RLT prelude must preserve that ordering because the NPU PLE
+                # implementation consumes the staged metadata on the next
+                # layer invocation.
+                ple_toks = ple_input_ids if ple_input_ids is not None else input_ids
+                prelude_layers = self.layers[:cs]
+                if cs > 0 and hasattr(self, "_start_layer_ple_prefetch"):
+                    self._start_layer_ple_prefetch(
+                        prelude_layers[0], ple_toks, query_start_loc, ngram_context
+                    )
+                block_output = None
+                injection = None
+                for index, layer in enumerate(prelude_layers):
+                    if index + 1 < len(prelude_layers) and hasattr(self, "_start_layer_ple_prefetch"):
+                        self._start_layer_ple_prefetch(
+                            prelude_layers[index + 1], ple_toks, query_start_loc, ngram_context
+                        )
+                    hidden_states, block_output, injection = layer(
+                        hidden_states=hidden_states,
+                        prev_block_output=block_output,
+                        prev_injection=injection,
+                        positions=positions,
+                        input_ids=ple_toks,
+                        query_start_loc=query_start_loc,
+                        ngram_context=ngram_context,
+                    )
+                if block_output is not None and prelude_layers:
+                    hidden_states = prelude_layers[-1].mlp_hyper_connection.combine(
+                        hidden_states, block_output, injection
+                    )
                 rows = self._split_rlt_rows(hidden_states, spans)
                 for span, anchor in zip(spans, rows, strict=True):
                     step.states_by_request.setdefault(span.request_id, {})[span.token_start] = {
