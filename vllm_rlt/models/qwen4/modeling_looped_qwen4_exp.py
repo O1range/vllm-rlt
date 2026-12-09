@@ -1241,16 +1241,20 @@ def _build_qwen4_loop_classes(
                     step.states_by_request.setdefault(span.request_id, {})[span.token_start] = {
                         "anchor": anchor,
                         "hidden": anchor,
+                        "m0": None,
+                        "penult": None,
                     }
                 return hidden_states
 
             if step.op is LoopOp.CORE:
                 rows = []
                 anchors = []
+                saved_states = []
                 for span in spans:
                     state = step.states_by_request[span.request_id].pop(span.token_start)
                     rows.append(state["hidden"])
                     anchors.append(state["anchor"])
+                    saved_states.append(state)
                 hidden_states = self._join_rlt_rows(rows)
                 anchor = self._join_rlt_rows(anchors)
                 depth = spans[0].depth
@@ -1261,6 +1265,8 @@ def _build_qwen4_loop_classes(
                         self.layers[cs:ce], hidden_states, positions,
                         input_ids=None, query_start_loc=None, ngram_context=None,
                     )
+                    m0 = hidden_states
+                    penult = None
                 else:
                     previous = hidden_states
                     hidden_states = self.workspace_entries[depth - 1](anchor, previous)
@@ -1291,32 +1297,53 @@ def _build_qwen4_loop_classes(
                         hidden_states = pass_layers[-1].mlp_hyper_connection.combine(
                             hidden_states, block_output, injection
                         )
-                    if self.loop_cfg.loop_cd_omega:
-                        hidden_states, _ = outlier_guarded_loopcd_hidden(
-                            hidden_states,
-                            previous if self.loop_cfg.loop_cd_ref != "first" else anchor,
-                            omega=self.loop_cfg.loop_cd_omega,
-                            rms_match_enabled=self.loop_cfg.loop_cd_rms_match,
-                            outlier_rms_thresh=self.loop_cfg.loop_cd_outlier_thresh,
-                            thinking=True,
-                            return_stats=False,
-                        )
+                    saved_m0 = [state.get("m0") for state in saved_states]
+                    m0 = None if any(value is None for value in saved_m0) else self._join_rlt_rows(saved_m0)
+                    penult = previous
+                if depth == 0:
+                    m0 = hidden_states
                 new_rows = self._split_rlt_rows(hidden_states, spans)
                 new_anchors = self._split_rlt_rows(anchor, spans)
-                for span, value, saved_anchor in zip(spans, new_rows, new_anchors, strict=True):
+                m0_rows = self._split_rlt_rows(m0, spans) if m0 is not None else [None] * len(spans)
+                penult_rows = (
+                    self._split_rlt_rows(penult, spans) if penult is not None else [None] * len(spans)
+                )
+                for span, value, saved_anchor, row_m0, row_penult in zip(
+                    spans, new_rows, new_anchors, m0_rows, penult_rows, strict=True
+                ):
                     step.states_by_request.setdefault(span.request_id, {})[span.token_start] = {
                         "anchor": saved_anchor,
                         "hidden": value,
+                        "m0": row_m0,
+                        "penult": row_penult,
                     }
                 return hidden_states
 
             if step.op is not LoopOp.CODA:
                 raise ValueError(f"unsupported Qwen4 RLT operation {step.op!r}")
             rows = []
+            saved_states = []
             for span in spans:
                 state = step.states_by_request[span.request_id].pop(span.token_start)
                 rows.append(state["hidden"])
+                saved_states.append(state)
             hidden_states = self._join_rlt_rows(rows)
+            if self.loop_cfg.loop_cd_omega:
+                ref_key = "m0" if self.loop_cfg.loop_cd_ref == "first" else "penult"
+                ref_rows = [
+                    state[ref_key] if state.get(ref_key) is not None else state["hidden"]
+                    for state in saved_states
+                ]
+                m_ref = self._join_rlt_rows(ref_rows)
+                hidden_states, _ = outlier_guarded_loopcd_hidden(
+                    hidden_states,
+                    m_ref,
+                    omega=self.loop_cfg.loop_cd_omega,
+                    rms_match_enabled=self.loop_cfg.loop_cd_rms_match,
+                    outlier_rms_thresh=self.loop_cfg.loop_cd_outlier_thresh,
+                    thinking=True,
+                    return_stats=False,
+                )
             hidden_states, block_output, injection = self._run_rlt_layers(
                 self.layers[ce:], hidden_states, positions,
                 input_ids=None, query_start_loc=None, ngram_context=None,
@@ -1324,9 +1351,12 @@ def _build_qwen4_loop_classes(
             )
             if self.hyper_connection_mixer is None:
                 raise RuntimeError("Qwen4 RLT requires the final HyperConnection mixer")
-            _, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
-                hidden_states, block_output, injection
-            )
+            if self._uses_deferred_hc:
+                _, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
+                    hidden_states, block_output, injection
+                )
+            else:
+                sample_hidden_states = self.hyper_connection_mixer(hidden_states)
             return sample_hidden_states
 
     _LoopedQwen4Model.__name__ = model_cls_name
@@ -1570,6 +1600,8 @@ def _patch_ascend_router_gate() -> None:
         return output if not self.return_bias else (output, None)
 
     def forward(self, x):
+        if gate_cls._rlt_router_gate_mode == "native":
+            return original_forward(self, x)
         eligible = (
             self.weight.dtype == torch.bfloat16
             and x.dtype == torch.bfloat16
@@ -1654,6 +1686,10 @@ def _patch_ascend_moe_router() -> None:
         return topk_weights, topk_ids.to(target_dtype)
 
     def compute(self, hidden_states, router_logits, indices_type, *, input_ids=None):
+        if router_cls._rlt_native_topk_mode == "native":
+            return original_compute(
+                self, hidden_states, router_logits, indices_type, input_ids=input_ids
+            )
         eligible = (
             self.e_score_correction_bias is None
             and self.num_expert_group in (None, 1)
