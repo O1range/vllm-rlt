@@ -324,6 +324,41 @@ class LoopInputBuilder:
             )
         return self.single_logit_builder
 
+    @staticmethod
+    def _prepare_upstream_inputs(
+        runner: LoopModelRunner,
+        scheduler_output: SchedulerOutput,
+        batch_req_state: BatchReqState,
+        batch_desc: BatchExecutionDescriptor,
+        num_active_loras: int,
+    ) -> InputBatch:
+        """Use the upstream builder with Ascend's extra query-boundary slot hidden.
+
+        vLLM-Ascend keeps one additional ``query_start_loc`` element for FIA
+        graph padding.  The upstream eager builder allocates and copies
+        ``max_num_reqs + 1`` values, so exposing the full Ascend buffer makes
+        the NPU copy reject a shorter source tensor before the model runs.
+        The returned batch retains a view of the same storage.
+        """
+        query_start_loc = getattr(runner.input_buffers, "query_start_loc", None)
+        max_num_reqs = getattr(runner, "max_num_reqs", None)
+        if (
+            query_start_loc is None
+            or max_num_reqs is None
+            or query_start_loc.shape[0] <= max_num_reqs + 1
+        ):
+            return GPUModelRunner.prepare_inputs(
+                runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
+            )
+
+        runner.input_buffers.query_start_loc = query_start_loc[: max_num_reqs + 1]
+        try:
+            return GPUModelRunner.prepare_inputs(
+                runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
+            )
+        finally:
+            runner.input_buffers.query_start_loc = query_start_loc
+
     def gather_batch_req_state(
         self, runner: LoopModelRunner, scheduler_output: SchedulerOutput, dummy_run: bool
     ) -> tuple[BatchReqState | None, int | None]:
@@ -496,7 +531,7 @@ class LoopInputBuilder:
                 draft_inputs=built_draft_inputs,
             )
         else:
-            batch = GPUModelRunner.prepare_inputs(
+            batch = self._prepare_upstream_inputs(
                 runner, scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             if step is not None and step.num_tokens_after_padding is not None:

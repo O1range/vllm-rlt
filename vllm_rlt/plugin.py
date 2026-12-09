@@ -55,19 +55,6 @@ def register() -> None:
 
     replace_request_class()
     _register_qwen4_moe_config_bridge()
-    # Plugin registration runs independently in vLLM's model-inspection and
-    # engine worker processes. Install Ascend's local router compatibility in
-    # both processes before the model class is constructed.
-    try:
-        from vllm_rlt.models.qwen4.modeling_looped_qwen4_exp import (
-            _patch_ascend_moe_router,
-            _patch_ascend_router_gate,
-        )
-
-        _patch_ascend_router_gate()
-        _patch_ascend_moe_router()
-    except (ImportError, AttributeError, RuntimeError):
-        pass
     ModelRegistry.register_model(
         "Inkling2LoopForConditionalGeneration",
         "vllm_rlt.models.inkling2.model:LoopInklingForConditionalGeneration",

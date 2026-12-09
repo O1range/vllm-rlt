@@ -502,8 +502,6 @@ def _build_qwen4_loop_classes(
         rlt_partition_core_variants = False
 
         def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
-            _patch_ascend_router_gate()
-            _patch_ascend_moe_router()
             check_vllm_loop_compilation_config(vllm_config, model_cls_name)
             tp_size = get_tensor_model_parallel_world_size()
             if tp_size > 1 and looped_prefix != "LoopedQwen4Moe":
@@ -1187,7 +1185,8 @@ def _build_qwen4_loop_classes(
             input_ids: torch.Tensor | None,
             query_start_loc: torch.Tensor | None,
             ngram_context: torch.Tensor | None,
-        ) -> torch.Tensor:
+            defer_final_mixer: bool = False,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
             block_output = None
             injection = None
             for layer in layers:
@@ -1200,6 +1199,8 @@ def _build_qwen4_loop_classes(
                     query_start_loc=query_start_loc,
                     ngram_context=ngram_context,
                 )
+            if defer_final_mixer:
+                return hidden_states, block_output, injection
             if block_output is not None and layers:
                 hidden_states = layers[-1].mlp_hyper_connection.combine(
                     hidden_states, block_output, injection
@@ -1316,13 +1317,17 @@ def _build_qwen4_loop_classes(
                 state = step.states_by_request[span.request_id].pop(span.token_start)
                 rows.append(state["hidden"])
             hidden_states = self._join_rlt_rows(rows)
-            hidden_states = self._run_rlt_layers(
+            hidden_states, block_output, injection = self._run_rlt_layers(
                 self.layers[ce:], hidden_states, positions,
                 input_ids=None, query_start_loc=None, ngram_context=None,
+                defer_final_mixer=True,
             )
             if self.hyper_connection_mixer is None:
                 raise RuntimeError("Qwen4 RLT requires the final HyperConnection mixer")
-            return self.hyper_connection_mixer(hidden_states)
+            _, sample_hidden_states, _ = self.hyper_connection_mixer.combine_and_mix(
+                hidden_states, block_output, injection
+            )
+            return sample_hidden_states
 
     _LoopedQwen4Model.__name__ = model_cls_name
     _LoopedQwen4Model.__qualname__ = model_cls_name
@@ -1558,20 +1563,56 @@ def _patch_ascend_router_gate() -> None:
         return
 
     original_forward = gate_cls.forward
+    gate_cls._rlt_router_gate_mode = None
+
+    def fallback(self, x):
+        output = torch.matmul(x, self.weight.t()).to(torch.float32)
+        return output if not self.return_bias else (output, None)
 
     def forward(self, x):
-        if (
+        eligible = (
             self.weight.dtype == torch.bfloat16
             and x.dtype == torch.bfloat16
             and self.out_dtype == torch.float32
             and self.bias is None
-        ):
-            output = torch.matmul(x, self.weight.t()).to(torch.float32)
-            return output if not self.return_bias else (output, None)
-        return original_forward(self, x)
+        )
+        if not eligible or gate_cls._rlt_router_gate_mode == "fallback":
+            return original_forward(self, x) if not eligible else fallback(self, x)
+        try:
+            output = original_forward(self, x)
+        except RuntimeError as exc:
+            if not _is_router_capability_error(exc, "out_dtype", "mm"):
+                raise
+            gate_cls._rlt_router_gate_mode = "fallback"
+            logger.warning(
+                "vLLM-Ascend router mm(out_dtype=...) is unavailable. "
+                "Using the BF16 matmul fallback for Qwen4 router gates."
+            )
+            return fallback(self, x)
+        gate_cls._rlt_router_gate_mode = "native"
+        return output
 
     gate_cls.forward = forward
     gate_cls._rlt_router_gate_patched = True
+
+
+def _is_router_capability_error(exc: RuntimeError, *operation_markers: str) -> bool:
+    """Limit router fallbacks to known CANN capability errors."""
+    message = str(exc).lower()
+    if "161002" in message:
+        return True
+    if not any(marker in message for marker in operation_markers):
+        return False
+    return any(
+        marker in message
+        for marker in (
+            "unsupported",
+            "not support",
+            "not supported",
+            "not implemented",
+            "only support",
+        )
+    )
 
 
 def _patch_ascend_moe_router() -> None:
@@ -1594,32 +1635,55 @@ def _patch_ascend_moe_router() -> None:
     if getattr(router_cls, "_rlt_native_topk_patched", False):
         return
     original_compute = router_cls._compute_native_routing
+    router_cls._rlt_native_topk_mode = None
+
+    def fallback(self, router_logits, indices_type):
+        scores = router_logits.float()
+        if self.scoring_func == "softmax":
+            scores = torch.softmax(scores, dim=-1)
+        else:
+            scores = torch.sigmoid(scores)
+        topk_weights, topk_ids = torch.topk(scores, self.top_k, dim=-1)
+        if self.renormalize:
+            topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(
+                torch.finfo(topk_weights.dtype).tiny
+            )
+        if self.routed_scaling_factor != 1.0:
+            topk_weights = topk_weights * self.routed_scaling_factor
+        target_dtype = torch.int32 if indices_type is None else indices_type
+        return topk_weights, topk_ids.to(target_dtype)
 
     def compute(self, hidden_states, router_logits, indices_type, *, input_ids=None):
-        if (
+        eligible = (
             self.e_score_correction_bias is None
             and self.num_expert_group in (None, 1)
             and self.topk_group in (None, 1)
             and self.scoring_func in ("softmax", "sigmoid")
             and not self._use_gating_top_k_with_map
-        ):
-            scores = router_logits.float()
-            if self.scoring_func == "softmax":
-                scores = torch.softmax(scores, dim=-1)
-            else:
-                scores = torch.sigmoid(scores)
-            topk_weights, topk_ids = torch.topk(scores, self.top_k, dim=-1)
-            if self.renormalize:
-                topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True).clamp_min(
-                    torch.finfo(topk_weights.dtype).tiny
-                )
-            if self.routed_scaling_factor != 1.0:
-                topk_weights = topk_weights * self.routed_scaling_factor
-            target_dtype = torch.int32 if indices_type is None else indices_type
-            return topk_weights, topk_ids.to(target_dtype)
-        return original_compute(
-            self, hidden_states, router_logits, indices_type, input_ids=input_ids
         )
+        if not eligible or router_cls._rlt_native_topk_mode == "fallback":
+            return (
+                original_compute(
+                    self, hidden_states, router_logits, indices_type, input_ids=input_ids
+                )
+                if not eligible
+                else fallback(self, router_logits, indices_type)
+            )
+        try:
+            output = original_compute(
+                self, hidden_states, router_logits, indices_type, input_ids=input_ids
+            )
+        except RuntimeError as exc:
+            if not _is_router_capability_error(exc, "gating_top_k", "renorm", "top_k"):
+                raise
+            router_cls._rlt_native_topk_mode = "fallback"
+            logger.warning(
+                "vLLM-Ascend npu_moe_gating_top_k(renorm=1) is unavailable. "
+                "Using the PyTorch top-k fallback for Qwen4 routing."
+            )
+            return fallback(self, router_logits, indices_type)
+        router_cls._rlt_native_topk_mode = "native"
+        return output
 
     router_cls._compute_native_routing = compute
     router_cls._rlt_native_topk_patched = True

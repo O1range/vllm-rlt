@@ -19,16 +19,24 @@ QSA boundary mixers at layers `15`, `19`, `23`, and `27`.
 
 ## Environment
 
-The current development environment is `rlt-qwen4-ascend`. It was cloned from
-the local `rlt` environment and uses Python 3.11, PyTorch 2.9.0, and
-torch-npu 2.9.0. The vLLM-Ascend source checkout is the Qwen4 compatibility
-branch based on PR #24674. The validated Qwen4 Ascend container uses a newer
-PyTorch, torch-npu, and CANN combination, so the local stack remains an
-integration environment until those versions are installed together.
+The host has eight Ascend 910B3 devices and CANN 8.5.2. The original
+`rlt-qwen4-ascend` environment uses Python 3.11, PyTorch 2.9.0, and
+torch-npu 2.9.0. The executable host environment is `rlt-qwen4-ascend210`,
+with PyTorch 2.10.0, `torch-npu 2.10.0.post4`, vLLM 0.34.0, vLLM-Ascend PR
+#24674, Triton-Ascend 3.6.0.post2, and FLA NPU A3 26.11.0.dev20261126.
 
-The runnable compatibility environment is `rlt-qwen4-ascend210`. It uses
-PyTorch 2.10.0, `torch-npu 2.10.0.post4`, vLLM 0.34.0, vLLM-Ascend PR #24674,
-Triton-Ascend 3.6.0.post2, FLA NPU A3 26.11.0.dev20261126, and CANN 8.5.2.
+The validated Qwen4 software stack is available in
+`quay.io/ascend/vllm-ascend:qwen4-35b-a3b`. It contains CANN 9.3.0.P253,
+torch-npu 2.10.0.post7, vLLM commit `65ada0c40`, vLLM-Ascend commit
+`1557e5b95`, and FLA NPU A2 26.11.0.dev20261126. This is the A2 image used for
+the host's 910B3 product line. The host Docker daemon has no registered
+Ascend runtime, so the working invocation uses a privileged container with
+the NPU device nodes and host driver directory mounted explicitly.
+
+The vLLM-Ascend Qwen4 recipe classifies 910B and 910B3 as the A2 lane. The
+host's standalone FLA NPU A3 wheel is therefore not the validated Qwen4
+combination. The container supplies the matching FLA NPU A2 wheel.
+
 The host does not provide an NVIDIA `libcuda.so.1`, so the RLT Ascend worker
 keeps vLLM's CUDA allocator optional and uses the vLLM-Ascend NPU worker.
 
@@ -45,7 +53,6 @@ conda activate rlt-qwen4-ascend210
 source /usr/local/Ascend/cann-8.5.2/set_env.sh
 source /data/disk/lh/ascend/atb-extract-20261208/atb/set_env.sh
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
-export COMPILE_CUSTOM_KERNELS=0
 export SOC_VERSION=ascend910b3
 export ASCEND_HOME_PATH=/usr/local/Ascend/cann-8.5.2
 
@@ -66,43 +73,69 @@ still declares `model_type=qwen4_moe`.
 
 ## Eager validation command
 
-After installing a matching vLLM, vLLM-Ascend, torch-npu, and CANN stack, use
-two free 910B3 devices for the first fixed-loop run.
+The fixed-loop run below uses the validated Qwen4 container. It uses the
+default Docker bridge network because the host HCCL setup does not provide a
+working host-network interface configuration.
 
 ```bash
-export ASCEND_RT_VISIBLE_DEVICES=1,2
-export VLLM_LOOPED_CKPT="$LOOP_ADAPTER"
-export VLLM_ENGINE_READY_TIMEOUT_S=1200
-
-vllm-rlt serve "$MODEL" \
-  --served-model-name looped-qwen4 \
-  --trust-remote-code \
-  --language-model-only \
-  --dtype bfloat16 \
-  --tensor-parallel-size 2 \
-  --enforce-eager \
-  --no-async-scheduling \
-  --max-model-len 4096 \
-  --max-num-seqs 1 \
-  --max-num-batched-tokens 512
+docker run --rm --name rlt-looped-qwen4-cann930 --privileged --shm-size=128g \
+  --device /dev/davinci4 --device /dev/davinci5 \
+  --device /dev/davinci_manager --device /dev/devmm_svm --device /dev/hisi_hdc \
+  -v /usr/local/Ascend/driver:/usr/local/Ascend/driver:ro \
+  -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro \
+  -v "$MODEL":/models/Qwen4-35B-A3B:ro \
+  -v "$(dirname "$LOOP_ADAPTER")":/models/Looped-Qwen4-35B-A3B:ro \
+  -v "$PWD":/workspace/vllm-rlt \
+  -e ASCEND_RT_VISIBLE_DEVICES=4,5 \
+  -e SOC_VERSION=ascend910b3 \
+  -e VLLM_ENGINE_READY_TIMEOUT_S=1800 \
+  -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000 \
+  -e VLLM_WORKER_MULTIPROC_METHOD=spawn \
+  -e VLLM_LOOPED_CKPT=/models/Looped-Qwen4-35B-A3B/ckpt_best_alesha_v3.safetensors \
+  quay.io/ascend/vllm-ascend:qwen4-35b-a3b bash -lc '
+    git config --global --add safe.directory /workspace/vllm-rlt
+    pip install --no-deps --no-build-isolation -e /workspace/vllm-rlt
+    vllm-rlt serve /models/Qwen4-35B-A3B \
+      --served-model-name looped-qwen4 \
+      --trust-remote-code \
+      --language-model-only \
+      --dtype bfloat16 \
+      --tensor-parallel-size 2 \
+      --enforce-eager \
+      --no-async-scheduling \
+      --max-model-len 64 \
+      --max-num-seqs 1 \
+      --max-num-batched-tokens 64
+  '
 ```
 
-The initial correctness matrix covers T=1, T=2, and T=3 with prefill,
-chunked prefill, decode, and batch state routing before enabling ACLGraph or
-async scheduling.
+The container starts with two free devices, loads the 35B checkpoint, and
+finishes eager engine initialization in about 128 seconds after model load.
+The first request compiles QSA/GBSA and related CANN extensions. Subsequent
+requests reuse those compiled extensions.
+
+The native router operators in the container were also called directly with
+BF16 inputs. `torch.mm(..., out_dtype=torch.float32)` returned an FP32 tensor,
+and `npu_moe_gating_top_k(..., renorm=1)` returned the expected top-k tensors.
 
 ## Current validation status
 
 - Plugin registration, release-vLLM Qwen4 config conversion, loop geometry, and
   adapter metadata tests pass locally.
 - The NPU worker loads both TP2 shards and completes Qwen4 hybrid KV-cache
-  planning in eager mode. The observed run used 52.78 GiB per NPU for weights,
-  2.80 GiB for KV cache, and a 6-group Qwen4 cache layout.
-- CANN 8.5.2 lacks the `mm(out_dtype=...)` router behavior and the
-  `npu_moe_gating_top_k(renorm=1)` behavior used by the vLLM-Ascend fast path.
-  The plugin keeps both fallbacks on NPU tensors. These paths must be removed
-  or rechecked against the target vLLM-Ascend container before performance work.
-- The local run reached vLLM-Ascend compile/warmup after model loading and KV
-  allocation, but did not become ready within the 600-second default engine
-  timeout. No fixed-loop generation, HF parity, ACLGraph, async scheduling, or
-  W1-W7 benchmark result is claimed yet.
+  planning in eager mode. The container run uses 36 main/compressed owners,
+  18 raw circular owners, and 6 total cache groups.
+- The router compatibility patches first call the vLLM-Ascend native
+  `mm(out_dtype=torch.float32)` and `npu_moe_gating_top_k(renorm=1)` paths.
+  They switch to the local NPU fallbacks only after a recognized capability
+  error. The host CANN 8.5.2 path remains covered while the CANN 9.3.0 image
+  keeps the native fast paths available.
+- The first fixed-loop Eager request completed on TP2 and returned four streamed
+  tokens with `finish_reason=length`. A second request completed through the
+  already compiled QSA/GBSA path.
+- The `query_start_loc` bridge hides vLLM-Ascend's extra FIA padding element
+  when the loop runner uses the upstream eager input builder. The Coda path
+  preserves the final block output and injection and calls Ascend's native
+  `combine_and_mix` interface.
+- HuggingFace/reference numerical parity, T=1/T=2 controls, ACLGraph, async
+  scheduling, and W1-W7 benchmark results remain pending.
