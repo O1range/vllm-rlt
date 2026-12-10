@@ -143,16 +143,20 @@ and `npu_moe_gating_top_k(..., renorm=1)` returned the expected top-k tensors.
 ### Ascend stateful-attention execution
 
 Qwen4's GDN and QSA state must be updated by one native model forward. The
-Ascend adapter therefore executes the complete fixed loop in the first logical
-Prelude receipt and carries its hidden result through the scheduler's Core and
-Coda receipts. This preserves the native vLLM-Ascend metadata, KV cache, PLE,
-and Mamba state path. The mode is selected automatically on NPU. Set
-`VLLM_LOOPED_ASCEND_STAGED=1` only when debugging the experimental split path.
+Ascend adapter therefore executes the complete fixed loop in one scheduler
+CORE step. This preserves the native vLLM-Ascend metadata, KV cache, PLE, and
+Mamba state path without issuing empty Core/Coda receipts. The mode is selected
+automatically by `vllm-rlt serve` on NPU. `VLLM_LOOPED_ASCEND_STAGED=1` keeps
+the safe native-state fallback for compatibility. Set
+`VLLM_LOOPED_ASCEND_PHYSICAL_STAGED=1` to run the experimental split path.
 
-With `VLLM_LOOPED_CKPT=none`, the native-state path is greedy-identical to the
-native vLLM-Ascend server for both `T=1` and fixed `T=3`. The split path is
-kept for comparison and currently fails this identity check because its
-stateful GDN/QSA updates occur across separate physical forwards.
+With `T=1`, the native-state path is greedy-identical to the native
+vLLM-Ascend server. At `T=3`, zero-adapter recurrence and the real adapter can
+change the continuation while preserving finite, coherent logits. The split
+path is kept for comparison and currently fails the T=1 identity check because
+its stateful GDN updates occur across separate physical forwards. Dynamic loop
+requests remain rejected while the scheduler uses the collapsed fixed-loop
+layout.
 
 - Independent HuggingFace/reference logit dumps, ACLGraph, async scheduling,
   and W1-W7 benchmark results remain pending.

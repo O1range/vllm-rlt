@@ -618,9 +618,20 @@ def _build_qwen4_loop_classes(
             self._base_fwd_params = frozenset(inspect.signature(BaseModelCls.forward).parameters)
             self._uses_deferred_hc = "prev_block_output" in self._layer_fwd_params
             staged_override = os.environ.get("VLLM_LOOPED_ASCEND_STAGED", "").strip().lower()
+            physical_staged = os.environ.get(
+                "VLLM_LOOPED_ASCEND_PHYSICAL_STAGED", ""
+            ).strip().lower()
             full_override = os.environ.get("VLLM_LOOPED_ASCEND_FULL_FORWARD", "").strip().lower()
-            if staged_override in ("1", "true", "yes", "on"):
+            if physical_staged in ("1", "true", "yes", "on"):
                 self._ascend_full_forward = False
+            elif staged_override in ("1", "true", "yes", "on"):
+                logger.warning(
+                    "%s keeps native full forward on Ascend. Set "
+                    "VLLM_LOOPED_ASCEND_PHYSICAL_STAGED=1 to run the experimental "
+                    "split GDN path.",
+                    model_cls_name,
+                )
+                self._ascend_full_forward = True
             elif full_override:
                 self._ascend_full_forward = full_override in ("1", "true", "yes", "on")
             else:
@@ -1272,6 +1283,26 @@ def _build_qwen4_loop_classes(
                 return hidden_states
 
             if step.op is LoopOp.CORE:
+                has_saved_rows = all(
+                    span.token_start in step.states_by_request.get(span.request_id, {})
+                    for span in spans
+                )
+                if not has_saved_rows:
+                    token = loop_execution.set(None)
+                    try:
+                        hidden_states = self.forward(
+                            input_ids,
+                            positions,
+                            inputs_embeds=inputs_embeds,
+                            ple_input_ids=ple_input_ids,
+                            query_start_loc=query_start_loc,
+                            ngram_context=ngram_context,
+                        )
+                    finally:
+                        loop_execution.reset(token)
+                    if not isinstance(hidden_states, torch.Tensor):
+                        raise RuntimeError("Qwen4 full-step execution returned intermediate tensors")
+                    return hidden_states
                 for span in spans:
                     state = step.states_by_request[span.request_id].pop(span.token_start)
                     step.states_by_request[span.request_id][span.token_start] = state

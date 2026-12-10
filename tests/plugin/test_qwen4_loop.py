@@ -21,6 +21,20 @@ def test_qwen4_loop_layout_uses_fixed_three_pass_geometry():
     assert not layout.variable_depth
 
 
+def test_qwen4_full_forward_layout_collapses_scheduler_steps(monkeypatch):
+    text = SimpleNamespace(
+        model_type="qwen4_moe_text",
+        num_hidden_layers=40,
+    )
+    monkeypatch.setenv("VLLM_LOOPED_ASCEND_COLLAPSE_STEPS", "1")
+
+    layout = LoopLayout.from_model_config(SimpleNamespace(hf_text_config=text))
+
+    assert layout.full_forward
+    assert layout.num_loops == 1
+    assert not layout.has_prelude and not layout.has_coda
+
+
 def test_looped_qwen4_adapter_metadata_matches_model_geometry():
     metadata_path = Path("/data/disk/lh/models/Looped-Qwen4-35B-A3B/ckpt_best_alesha_v3.json")
     if not metadata_path.is_file():

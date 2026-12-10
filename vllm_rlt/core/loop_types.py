@@ -19,6 +19,7 @@ class LoopLayout:
     variable_depth: bool
     early_exit: bool = False
     self_speculation: bool = False
+    full_forward: bool = False
 
     @property
     def first_op(self) -> LoopOp:
@@ -42,12 +43,15 @@ class LoopLayout:
             configured_passes = int(getattr(text, "rlt_num_loop_passes", 3))
             env_passes = os.environ.get("VLLM_LOOPED_NUM_PASSES", "").strip()
             num_passes = 1 if control_t1 else int(env_passes) if env_passes else configured_passes
-            return cls(
-                num_passes,
-                True,
-                True,
-                False,
+            full_forward = os.environ.get("VLLM_LOOPED_ASCEND_COLLAPSE_STEPS", "").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
             )
+            if full_forward:
+                return cls(1, False, False, False, full_forward=True)
+            return cls(num_passes, True, True, False)
         if text.model_type == "ouro":
             return cls(text.total_ut_steps, False, False, True, early_exit=True)
         if text.model_type == "dory":

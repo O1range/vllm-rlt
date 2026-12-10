@@ -111,6 +111,7 @@ class LoopModelRunner(GPUModelRunner):
         self, vllm_config: VllmConfig, device: torch.device, graph_mode: CUDAGraphMode | None
     ) -> None:
         layout = LoopLayout.from_model_config(vllm_config.model_config)
+        self._full_forward_layout = layout.full_forward
         stages = int(layout.has_prelude) + layout.num_loops + int(layout.has_coda)
         self._uva_capacity = max(2, vllm_config.max_concurrent_batches) * stages
         with _loop_uva_defaults(self._uva_capacity):
@@ -284,6 +285,7 @@ class LoopModelRunner(GPUModelRunner):
     def _submit_forward(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
+        step = loop_execution.get()
         if not kwargs.get("dummy_run"):
             # An intermediate RLT receipt can reach EngineCore before device work
             # finishes, and one plan can issue several MRv2 forwards. Count the
@@ -297,7 +299,6 @@ class LoopModelRunner(GPUModelRunner):
             else:
                 self._uva_current_event = torch.cuda.Event(blocking=True)
             self._uva_current_event_recorded = False
-            step = loop_execution.get()
             if (
                 self._early_uva_release
                 and step is not None
@@ -329,6 +330,11 @@ class LoopModelRunner(GPUModelRunner):
             raise RuntimeError("a loop completion is still waiting to be collected")
 
         core_samples = op is LoopOp.CORE and getattr(self.model, "rlt_core_samples", False)
+        full_forward_core = (
+            op is LoopOp.CORE
+            and self._full_forward_layout
+            and any(span.sample for span in scheduler_output.spans)
+        )
         manual_coda = op is LoopOp.CODA and any(
             span.draft_coda or span.verifies_block for span in scheduler_output.spans
         )
@@ -445,7 +451,7 @@ class LoopModelRunner(GPUModelRunner):
             ):
                 store_block_drafts(self, step.ordered_spans)
                 continue
-            if manual_coda or (
+            if manual_coda or full_forward_core or (
                 core_samples and (any(span.last_core for span in spans) or step.exit_depths)
             ):
                 context = loop_execution.set(step)
