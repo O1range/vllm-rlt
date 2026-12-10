@@ -125,8 +125,8 @@ class LoopModelRunner(GPUModelRunner):
         self._draft_states: LoopStateStore = {}
         self._pending_loop_output: ModelRunnerOutput | AsyncModelRunnerOutput | None = None
         self._loop_input_builder = LoopInputBuilder()
-        self._uva_pending_events: deque[torch.cuda.Event] = deque()
-        self._uva_current_event: torch.cuda.Event | None = None
+        self._uva_pending_events: deque[Any] = deque()
+        self._uva_current_event: Any | None = None
         self._uva_current_event_recorded = False
         options = LoopRuntimeConfig.from_additional_config(
             cast(Mapping[str, object], vllm_config.additional_config)
@@ -282,6 +282,11 @@ class LoopModelRunner(GPUModelRunner):
             self._uva_current_event.record(self.main_stream)
             self._uva_current_event_recorded = True
 
+    def _new_uva_event(self) -> Any:
+        if getattr(self.device, "type", None) == "npu" and hasattr(torch, "npu"):
+            return torch.npu.Event(blocking=True)
+        return torch.cuda.Event(blocking=True)
+
     def _submit_forward(
         self, scheduler_output: SchedulerOutput, *args: Any, **kwargs: Any
     ) -> ForwardResult:
@@ -297,7 +302,7 @@ class LoopModelRunner(GPUModelRunner):
                 self._uva_current_event = self._uva_pending_events.popleft()
                 self._uva_current_event.synchronize()
             else:
-                self._uva_current_event = torch.cuda.Event(blocking=True)
+                self._uva_current_event = self._new_uva_event()
             self._uva_current_event_recorded = False
             if (
                 self._early_uva_release

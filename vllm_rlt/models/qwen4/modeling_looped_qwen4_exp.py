@@ -21,7 +21,6 @@ from __future__ import annotations
 import gc
 import inspect
 import math
-import os
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from pathlib import Path
@@ -65,7 +64,7 @@ from .runtime import (
     validate_loop_cd_buffers,
 )
 
-from vllm_rlt.core.loop_types import LoopOp
+from vllm_rlt.core.loop_types import LoopOp, ascend_full_forward_enabled
 from vllm_rlt.worker.loop_execution import loop_execution
 
 logger = init_logger(__name__)
@@ -617,30 +616,7 @@ def _build_qwen4_loop_classes(
             self._layer_fwd_params = set(inspect.signature(self.layers[0].forward).parameters)
             self._base_fwd_params = frozenset(inspect.signature(BaseModelCls.forward).parameters)
             self._uses_deferred_hc = "prev_block_output" in self._layer_fwd_params
-            staged_override = os.environ.get("VLLM_LOOPED_ASCEND_STAGED", "").strip().lower()
-            physical_staged = os.environ.get(
-                "VLLM_LOOPED_ASCEND_PHYSICAL_STAGED", ""
-            ).strip().lower()
-            full_override = os.environ.get("VLLM_LOOPED_ASCEND_FULL_FORWARD", "").strip().lower()
-            if physical_staged in ("1", "true", "yes", "on"):
-                self._ascend_full_forward = False
-            elif staged_override in ("1", "true", "yes", "on"):
-                logger.warning(
-                    "%s keeps native full forward on Ascend. Set "
-                    "VLLM_LOOPED_ASCEND_PHYSICAL_STAGED=1 to run the experimental "
-                    "split GDN path.",
-                    model_cls_name,
-                )
-                self._ascend_full_forward = True
-            elif full_override:
-                self._ascend_full_forward = full_override in ("1", "true", "yes", "on")
-            else:
-                try:
-                    from vllm.platforms import current_platform
-
-                    self._ascend_full_forward = current_platform.device_type == "npu"
-                except (ImportError, AttributeError):
-                    self._ascend_full_forward = False
+            self._ascend_full_forward = ascend_full_forward_enabled()
             if self._ascend_full_forward:
                 logger.info(
                     "%s uses native-state full forward on Ascend for stateful Qwen4 attention",

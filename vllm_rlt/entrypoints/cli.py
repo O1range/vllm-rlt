@@ -32,23 +32,6 @@ def main() -> None:
         apply_runtime_args(args)
     except ValueError as exc:
         serve_parser.error(str(exc))
-    try:
-        from vllm.platforms import current_platform
-
-        staged = os.environ.get("VLLM_LOOPED_ASCEND_STAGED", "").strip().lower()
-        physical_staged = os.environ.get(
-            "VLLM_LOOPED_ASCEND_PHYSICAL_STAGED", ""
-        ).strip().lower()
-        full = os.environ.get("VLLM_LOOPED_ASCEND_FULL_FORWARD", "").strip().lower()
-        if current_platform.device_type == "npu":
-            collapse = (
-                full in ("1", "true", "yes", "on")
-                if full
-                else physical_staged not in ("1", "true", "yes", "on")
-            )
-            os.environ["VLLM_LOOPED_ASCEND_COLLAPSE_STEPS"] = "1" if collapse else "0"
-    except (ImportError, AttributeError):
-        pass
     configure_logging_from_args(args)
     command.validate(args)
     command.cmd(args)

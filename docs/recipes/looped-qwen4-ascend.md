@@ -146,9 +146,8 @@ Qwen4's GDN and QSA state must be updated by one native model forward. The
 Ascend adapter therefore executes the complete fixed loop in one scheduler
 CORE step. This preserves the native vLLM-Ascend metadata, KV cache, PLE, and
 Mamba state path without issuing empty Core/Coda receipts. The mode is selected
-automatically by `vllm-rlt serve` on NPU. `VLLM_LOOPED_ASCEND_STAGED=1` keeps
-the safe native-state fallback for compatibility. Set
-`VLLM_LOOPED_ASCEND_PHYSICAL_STAGED=1` to run the experimental split path.
+automatically by both `vllm-rlt serve` and offline `LLM(...)` on NPU. Set
+`VLLM_LOOPED_ASCEND_PHYSICAL_STAGED=1` only to run the experimental split path.
 
 With `T=1`, the native-state path is greedy-identical to the native
 vLLM-Ascend server. At `T=3`, zero-adapter recurrence and the real adapter can

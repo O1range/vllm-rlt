@@ -9,7 +9,10 @@ import pytest
 from vllm_rlt.core.loop_types import LoopLayout
 
 
-def test_qwen4_loop_layout_uses_fixed_three_pass_geometry():
+def test_qwen4_loop_layout_uses_fixed_three_pass_geometry(monkeypatch):
+    import vllm_rlt.core.loop_types as loop_types
+
+    monkeypatch.setattr(loop_types, "_current_platform", SimpleNamespace(device_type="cuda"))
     text = SimpleNamespace(
         model_type="qwen4_moe_text",
         num_hidden_layers=40,
@@ -22,12 +25,13 @@ def test_qwen4_loop_layout_uses_fixed_three_pass_geometry():
 
 
 def test_qwen4_full_forward_layout_collapses_scheduler_steps(monkeypatch):
+    import vllm_rlt.core.loop_types as loop_types
+
+    monkeypatch.setattr(loop_types, "_current_platform", SimpleNamespace(device_type="npu"))
     text = SimpleNamespace(
         model_type="qwen4_moe_text",
         num_hidden_layers=40,
     )
-    monkeypatch.setenv("VLLM_LOOPED_ASCEND_COLLAPSE_STEPS", "1")
-
     layout = LoopLayout.from_model_config(SimpleNamespace(hf_text_config=text))
 
     assert layout.full_forward

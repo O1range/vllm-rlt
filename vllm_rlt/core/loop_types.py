@@ -4,6 +4,22 @@ import os
 from dataclasses import dataclass
 from enum import StrEnum
 
+try:
+    from vllm.platforms import current_platform as _current_platform
+except Exception:
+    _current_platform = None
+
+
+def ascend_full_forward_enabled() -> bool:
+    """Use one native Qwen4 forward on NPU unless physical staging is requested."""
+    physical_staged = os.environ.get("VLLM_LOOPED_ASCEND_PHYSICAL_STAGED", "").strip().lower()
+    if physical_staged in ("1", "true", "yes", "on"):
+        return False
+    try:
+        return _current_platform is not None and _current_platform.device_type == "npu"
+    except Exception:
+        return False
+
 
 class LoopOp(StrEnum):
     PRELUDE = "prelude"
@@ -43,13 +59,7 @@ class LoopLayout:
             configured_passes = int(getattr(text, "rlt_num_loop_passes", 3))
             env_passes = os.environ.get("VLLM_LOOPED_NUM_PASSES", "").strip()
             num_passes = 1 if control_t1 else int(env_passes) if env_passes else configured_passes
-            full_forward = os.environ.get("VLLM_LOOPED_ASCEND_COLLAPSE_STEPS", "").strip().lower() in (
-                "1",
-                "true",
-                "yes",
-                "on",
-            )
-            if full_forward:
+            if ascend_full_forward_enabled():
                 return cls(1, False, False, False, full_forward=True)
             return cls(num_passes, True, True, False)
         if text.model_type == "ouro":
