@@ -98,6 +98,7 @@ class AscendLoopWorker(NPUWorker):
 
     def _make_model_runner(self):
         from vllm_rlt.worker.model_runner import get_loop_model_runner_cls
+        from vllm_rlt.core.loop_types import LoopLayout
 
         parallel = self.parallel_config
         if parallel.data_parallel_size > 1 or parallel.pipeline_parallel_size > 1:
@@ -106,7 +107,12 @@ class AscendLoopWorker(NPUWorker):
         worker_config = copy(self.vllm_config)
         graph_config = copy(worker_config.compilation_config)
         graph_mode = graph_config.cudagraph_mode
-        graph_config.cudagraph_mode = CUDAGraphMode.NONE
+        # Collapsed Qwen4 executes one native forward. Keep vLLM-Ascend's
+        # ACLGraph configuration for that path. Staged layouts use the RLT
+        # graph manager around each physical pass.
+        layout = LoopLayout.from_model_config(worker_config.model_config)
+        if not layout.full_forward:
+            graph_config.cudagraph_mode = CUDAGraphMode.NONE
         worker_config.compilation_config = graph_config
         self.vllm_config = worker_config
         self.compilation_config = graph_config

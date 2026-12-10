@@ -49,7 +49,9 @@ from vllm_rlt.worker.speculative import (
 logger = init_logger("vllm.rlt.loop_model_runner")
 
 
-ExecutionGroupKey: TypeAlias = tuple[int, bool, bool] | int | str
+ExecutionGroupKey: TypeAlias = (
+    tuple[int, bool, bool] | tuple[int, bool, bool, bool] | int | str
+)
 ForwardResult: TypeAlias = ModelRunnerOutput | IntermediateTensors | None
 
 
@@ -118,7 +120,7 @@ class LoopModelRunner(GPUModelRunner):
             super().__init__(vllm_config, device)
         self._loop_cudagraph_manager = (
             LoopCudaGraphManager(vllm_config, graph_mode)
-            if graph_mode not in (None, CUDAGraphMode.NONE)
+            if graph_mode not in (None, CUDAGraphMode.NONE) and not layout.full_forward
             else None
         )
         self._loop_states: LoopStateStore = {}
@@ -546,7 +548,25 @@ class LoopModelRunner(GPUModelRunner):
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
-                key = span.depth, span.last_core and not merge_core, span.propose_draft
+                loop_model = getattr(self.model, "language_model", self.model)
+                loop_model = getattr(loop_model, "model", loop_model)
+                full_forward_passes = int(
+                    getattr(getattr(loop_model, "loop_cfg", None), "num_passes", 1)
+                )
+                if self._full_forward_layout and full_forward_passes > 1:
+                    # A collapsed Qwen4 forward still has prefill and decode
+                    # rows with different sampling contracts. Keep them in
+                    # separate physical batches so a prompt chunk cannot
+                    # consume or clear the decode sampling state of another
+                    # request in the same CORE receipt.
+                    key = (
+                        span.depth,
+                        span.last_core and not merge_core,
+                        span.propose_draft,
+                        span.prefill,
+                    )
+                else:
+                    key = span.depth, span.last_core and not merge_core, span.propose_draft
             elif op is LoopOp.CODA and span.draft_coda and span.block_start is not None:
                 key = "block_draft"
             elif op is LoopOp.CODA and span.verifies_block:

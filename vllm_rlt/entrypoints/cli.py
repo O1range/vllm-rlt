@@ -10,7 +10,6 @@ def main() -> None:
     if allowlist is not None and "rlt" not in allowlist.split(","):
         os.environ["VLLM_PLUGINS"] = ",".join(filter(None, (allowlist, "rlt")))
 
-    from vllm.config.compilation import CUDAGraphMode
     from vllm.entrypoints.cli.serve import ServeSubcommand
     from vllm.entrypoints.common.startup import cli_env_setup
     from vllm.logger import configure_logging_from_args
@@ -22,12 +21,13 @@ def main() -> None:
     command = ServeSubcommand()
     serve_parser = command.subparser_init(subparsers)
     serve_parser.usage = "vllm-rlt serve [model_tag] [options]"
-    serve_parser.set_defaults(async_scheduling=True, enforce_eager=None, generation_config="vllm")
+    # Keep vLLM's native default for eager execution.  In particular, the
+    # Ascend worker needs ``enforce_eager=False`` to reach its ACLGraph path
+    # when the user does not pass an explicit execution-mode flag.
+    serve_parser.set_defaults(async_scheduling=True, enforce_eager=False, generation_config="vllm")
     add_runtime_args(serve_parser)
 
     args = parser.parse_args()
-    if args.enforce_eager is None:
-        args.enforce_eager = args.compilation_config.cudagraph_mode in (None, CUDAGraphMode.NONE)
     try:
         apply_runtime_args(args)
     except ValueError as exc:

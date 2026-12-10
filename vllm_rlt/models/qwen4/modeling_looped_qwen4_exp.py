@@ -916,7 +916,13 @@ def _build_qwen4_loop_classes(
             deepstack_input_embeds: IntermediateTensors | None = None,
             **kwargs: Any,
         ) -> torch.Tensor | IntermediateTensors:
-            step = loop_execution.get()
+            # The collapsed Ascend path is compiled by vLLM-Ascend's native
+            # torch.compile/ACLGraph pipeline.  Its full forward deliberately
+            # clears the loop context while retaining the adapter loop logic
+            # below, so tracing a ContextVar lookup here would make Dynamo
+            # reject the otherwise native execution path.  Staged CUDA and
+            # experimental physical-Ascend paths still use the context state.
+            step = None if self._ascend_full_forward else loop_execution.get()
             if step is not None:
                 return self._forward_rlt_step(
                     step,
