@@ -366,8 +366,67 @@ class LoopInputBuilder:
         self, runner: LoopModelRunner, scheduler_output: SchedulerOutput, dummy_run: bool
     ) -> tuple[BatchReqState | None, int | None]:
         step = loop_execution.get()
+        if step is not None and getattr(runner, "_full_forward_layout", False):
+            # Ascend's sampler suppresses rows while seq_len < prefill_len.
+            # Keep the worker cursor aligned with the span being executed so
+            # a one-token prompt tail is recognized as prefill-as-decode.
+            states = runner.req_states
+            starts: dict[str, int] = {}
+            for span in step.spans:
+                starts[span.request_id] = min(
+                    starts.get(span.request_id, span.token_start), span.token_start
+                )
+            slots = [states.req_id_to_index[request_id] for request_id in starts]
+            positions = np.asarray(
+                [starts[request_id] for request_id in starts], dtype=np.int32
+            )
+            states.num_computed_tokens_np[slots] = positions
+            states.num_computed_prefill_tokens[slots] = np.minimum(
+                positions, states.prefill_len.np[slots]
+            )
+            states.num_computed_tokens.gpu.index_copy_(
+                0,
+                async_tensor_h2d(slots, device=states.num_computed_tokens.gpu.device),
+                async_tensor_h2d(
+                    positions,
+                    device=states.num_computed_tokens.gpu.device,
+                    dtype=torch.int32,
+                ),
+            )
         if dummy_run or step is None or not step.compact_core or not step.explicit_positions:
-            return GPUModelRunner.gather_batch_req_state(runner, scheduler_output, dummy_run)
+            batch_state, uniform_token_count = GPUModelRunner.gather_batch_req_state(
+                runner, scheduler_output, dummy_run
+            )
+            if (
+                batch_state is not None
+                and getattr(runner, "_full_forward_layout", False)
+                and step is not None
+            ):
+                # The collapsed full-forward path may submit the final prompt
+                # token as a one-token tail after an earlier chunk. Preserve
+                # Ascend's prefill-as-decode classification even when the
+                # worker's host prefill cursor has not advanced yet.
+                tail_ids = {
+                    span.request_id
+                    for span in step.spans
+                    if span.prefill and span.token_count == 1 and span.token_start > 0
+                }
+                if tail_ids:
+                    flags = (
+                        np.zeros(len(batch_state.req_ids), dtype=np.bool_)
+                        if batch_state.prefill_runs_as_decode_np is None
+                        else batch_state.prefill_runs_as_decode_np.copy()
+                    )
+                    for index, request_id in enumerate(batch_state.req_ids):
+                        if request_id in tail_ids:
+                            flags[index] = True
+                    batch_state = batch_state._replace(
+                        prefill_runs_as_decode_np=flags,
+                        decode_graph_eligible=bool(
+                            (flags | ~batch_state.is_prefilling_np).all()
+                        ),
+                    )
+            return batch_state, uniform_token_count
 
         model_state = getattr(runner, "model_state", None)
         can_pack = getattr(model_state, "can_pack_core", None)
@@ -468,6 +527,15 @@ class LoopInputBuilder:
             num_active_loras,
             allow_drafts=True,
         )
+        if (
+            row_keys is not None
+            and getattr(runner, "_full_forward_layout", False)
+        ):
+            # Use vLLM-Ascend's native builder for every collapsed NPU row.
+            # Its attention metadata covers GDN, QSA, and prompt-tail
+            # prefill-as-decode state, while the compact single-logit builder
+            # only provides the generic logits row layout.
+            row_keys = None
         block_rows = row_keys is not None and all(
             span.block_start is not None and span.token_count == 1
             for span in step.spans  # type: ignore[union-attr]

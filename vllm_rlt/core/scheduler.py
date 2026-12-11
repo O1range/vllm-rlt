@@ -927,24 +927,26 @@ class LoopScheduler(SchedulerInterface):
             if self.decode_pipeline and start >= request.num_tokens and len(state.spans) == 1
             else None
         )
+        prefill = start < request.num_prompt_tokens or not state.known_to_worker
         produces_token = input_token is not None or (pending is not None and not pending.prefill)
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         if start < request.num_prompt_tokens:
             count = min(count, self.prefill_chunk_size)
+        if (
+            self.layout.full_forward
+            and prefill
+            and start > 0
+            and count > 1
+            and start + count == request.num_prompt_tokens
+        ):
+            # vLLM-Ascend treats the final prompt token of a chunked request
+            # as a one-token prefill-as-decode row so its logits are sampled.
+            # Keep the preceding prompt prefix in the current chunk and let
+            # the next scheduler turn submit that native tail row.
+            count -= 1
         if count < 1:
             return None
-        prefill = start < request.num_prompt_tokens or not state.known_to_worker
-        # Reaching the end of the prompt advances KV state. It does not
-        # produce a completion token, even when ``request.num_tokens`` ends at
-        # the same position. The NPU mixed prefill/decode input builder omits
-        # a logits row for this prompt-tail span, so marking it as sampled
-        # leaves the scheduler waiting for a token that cannot exist.
-        if self.layout.full_forward:
-            produces_token = produces_token or (
-                not prefill and start + count == request.num_tokens
-            )
-        else:
-            produces_token = produces_token or start + count == request.num_tokens
+        produces_token = produces_token or start + count == request.num_tokens
         params = request.loop_params
         depth_limit = self.layout.num_loops
         adaptive = False

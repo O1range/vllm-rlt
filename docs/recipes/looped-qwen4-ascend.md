@@ -60,6 +60,7 @@ export VLLM_CACHE_ROOT=/cache/vllm
 export TRITON_HOME=/cache/triton-home
 export TRITON_CACHE_DIR=/cache/triton
 export TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor
+export TORCH_EXTENSIONS_DIR=/cache/torch-extensions
 export ASCEND_WORK_PATH=/cache/ascend/work
 export ASCEND_CACHE_PATH=/cache/ascend/cache
 export VLLM_ASCEND_BUILD_CACHE_DIR=/cache/vllm-ascend/csrc-build-cache
@@ -70,7 +71,8 @@ Add `-v "$QWEN4_CACHE":/cache` to the Docker command. vLLM stores
 runtime compilation artifacts below `ASCEND_CACHE_PATH`, while
 `VLLM_ASCEND_BUILD_CACHE_DIR` covers the vLLM-Ascend custom C++ build cache.
 The same cache must be used with the same container software, model, SOC
-version, and tensor-parallel configuration.
+version, and tensor-parallel configuration. `TORCH_EXTENSIONS_DIR` keeps
+PyTorch C++ extensions such as LightningIndexer in the same persistent volume.
 
 ## Stage 1 registration smoke test
 
@@ -119,6 +121,7 @@ docker run --rm --name rlt-looped-qwen4-cann930 --privileged --shm-size=128g \
   -e TRITON_HOME=/cache/triton-home \
   -e TRITON_CACHE_DIR=/cache/triton \
   -e TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor \
+  -e TORCH_EXTENSIONS_DIR=/cache/torch-extensions \
   -e ASCEND_WORK_PATH=/cache/ascend/work \
   -e ASCEND_CACHE_PATH=/cache/ascend/cache \
   -e VLLM_ASCEND_BUILD_CACHE_DIR=/cache/vllm-ascend/csrc-build-cache \
@@ -198,9 +201,14 @@ layout.
   BLNHC paths are visible in the worker logs.
 - The native Eager long-context control completes the 2212-token chunked
   prompt and four-request concurrent matrix. The RLT T=1 failure was traced to
-  the final prompt chunk being marked as sampled even though Ascend omits its
-  logits row. The scheduler now suppresses that prompt-tail sample in the
-  collapsed full-forward layout.
-- The final post-fix T=1 container rerun and the ACLGraph long-context matrix
-  remain pending when the reserved NPU pair is unavailable. W1-W7 scripts are
-  prepared but performance collection starts after that gate is green.
+  the final prompt chunk being submitted as a regular prefill row, which makes
+  Ascend suppress its logits row. The collapsed scheduler now emits a native
+  one-token prefill-as-decode tail.
+- The collapsed RLT path now splits a chunked prompt's final token into the
+  native Ascend prefill-as-decode form, advances the worker cursor before input
+  preparation, and routes all collapsed rows through vLLM-Ascend's native input
+  builder. A current CANN 9.3.0 Eager mixed matrix returns all three requests
+  successfully. The fresh native and RLT T=1 mixed outputs still diverge after
+  the first token, so the exact token gate and ACLGraph long-context matrix
+  remain open. W1-W7 scripts are prepared but performance collection starts
+  after that gate is green.

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from tests.plugin._scheduler_helpers import complete, request
 from vllm_rlt.core.loop_types import LoopLayout
 
 
@@ -37,6 +38,41 @@ def test_qwen4_full_forward_layout_collapses_scheduler_steps(monkeypatch):
     assert layout.full_forward
     assert layout.num_loops == 1
     assert not layout.has_prelude and not layout.has_coda
+
+
+def test_qwen4_full_forward_prompt_tail_admits_decode(monkeypatch, scheduler_factory):
+    import vllm_rlt.core.loop_types as loop_types
+
+    monkeypatch.setattr(loop_types, "_current_platform", SimpleNamespace(device_type="npu"))
+    monkeypatch.delenv("VLLM_LOOPED_ASCEND_PHYSICAL_STAGED", raising=False)
+    text = SimpleNamespace(model_type="qwen4_moe_text", num_hidden_layers=40)
+    scheduler = scheduler_factory(
+        text_config=text,
+        max_num_batched_tokens=4,
+        max_model_len=32,
+    )
+    requested = request("qwen", prompt=list(range(8)), max_tokens=2)
+    scheduler.add_request(requested)
+
+    first = scheduler.schedule()
+    assert first.op.value == "core"
+    assert first.spans[0].prefill and not first.spans[0].sample
+    complete(scheduler, first)
+
+    tail_prefix = scheduler.schedule()
+    assert tail_prefix.op.value == "core"
+    assert tail_prefix.spans[0].prefill and not tail_prefix.spans[0].sample
+    complete(scheduler, tail_prefix)
+
+    tail = scheduler.schedule()
+    assert tail.op.value == "core"
+    assert tail.spans[0].prefill and tail.spans[0].sample
+    assert tail.spans[0].token_count == 1
+    complete(scheduler, tail)
+
+    decode = scheduler.schedule()
+    assert decode.op.value == "core"
+    assert not decode.spans[0].prefill and decode.spans[0].sample
 
 
 def test_looped_qwen4_adapter_metadata_matches_model_geometry():

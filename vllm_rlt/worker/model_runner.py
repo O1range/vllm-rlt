@@ -453,7 +453,7 @@ class LoopModelRunner(GPUModelRunner):
                 continue
             group_full_forward_core = (
                 op is LoopOp.CORE
-                and self._full_forward_layout
+                and getattr(self, "_full_forward_layout", False)
                 and any(span.sample for span in spans)
             )
             if manual_coda or group_full_forward_core or (
