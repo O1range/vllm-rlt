@@ -454,8 +454,9 @@ class LoopModelRunner(GPUModelRunner):
             group_full_forward_core = (
                 op is LoopOp.CORE
                 and getattr(self, "_full_forward_layout", False)
-                and any(span.sample for span in spans)
             )
+            # Ascend's full-forward model state advances in post_update() on
+            # every physical chunk, including chunks that do not emit output.
             if manual_coda or group_full_forward_core or (
                 core_samples and (any(span.last_core for span in spans) or step.exit_depths)
             ):
@@ -607,6 +608,9 @@ class LoopModelRunner(GPUModelRunner):
             if manual_coda
             else set()
         )
+        sample_requests = {
+            span.request_id for span in step.ordered_spans if span.sample
+        }
         raw_sampled_ids = None
         if draft_requests:
             assert isinstance(result, AsyncOutput)
@@ -625,13 +629,13 @@ class LoopModelRunner(GPUModelRunner):
             sampled.update(
                 (request_id, ids)
                 for request_id, ids in zip(result.req_ids, result.sampled_token_ids)
-                if request_id not in draft_requests
+                if request_id not in draft_requests and request_id in sample_requests
             )
             if result.logprobs is not None:
                 for row, (request_id, ids) in enumerate(
                     zip(result.req_ids, result.sampled_token_ids)
                 ):
-                    if ids:
+                    if ids and request_id in sample_requests:
                         logprobs[request_id] = result.logprobs.slice_request(row, len(ids))
 
     def sample_tokens(
