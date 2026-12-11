@@ -932,18 +932,6 @@ class LoopScheduler(SchedulerInterface):
         count = 1 if produces_token else min(budget, request.num_tokens - start)
         if start < request.num_prompt_tokens:
             count = min(count, self.prefill_chunk_size)
-        if (
-            self.layout.full_forward
-            and prefill
-            and start > 0
-            and count > 1
-            and start + count == request.num_prompt_tokens
-        ):
-            # vLLM-Ascend treats the final prompt token of a chunked request
-            # as a one-token prefill-as-decode row so its logits are sampled.
-            # Keep the preceding prompt prefix in the current chunk and let
-            # the next scheduler turn submit that native tail row.
-            count -= 1
         if count < 1:
             return None
         produces_token = produces_token or start + count == request.num_tokens

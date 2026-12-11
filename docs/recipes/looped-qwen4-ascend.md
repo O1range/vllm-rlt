@@ -202,14 +202,11 @@ fixed-loop layout.
   BLNHC paths are visible in the worker logs.
 - The native Eager long-context control completes the 2212-token chunked
   prompt and four-request concurrent matrix. The RLT T=1 failure was traced to
-  the final prompt chunk being submitted as a regular prefill row, which makes
-  Ascend suppress its logits row. The collapsed scheduler now emits a native
-  one-token prefill-as-decode tail.
-- The collapsed RLT path now splits a chunked prompt's final token into the
-  native Ascend prefill-as-decode form, advances the worker cursor before input
-  preparation, and routes all collapsed rows through vLLM-Ascend's native input
-  builder. A current CANN 9.3.0 Eager mixed matrix returns all three requests
-  successfully. The fresh native and RLT T=1 mixed outputs still diverge after
-  the first token, so the exact token gate and ACLGraph long-context matrix
-  remain open. W1-W7 scripts are prepared but performance collection starts
-  after that gate is green.
+  the final prompt chunk being submitted with a stale worker cursor, which makes
+  Ascend suppress its logits row. The collapsed RLT path now advances the worker
+  cursor before input preparation and routes all collapsed rows through
+  vLLM-Ascend's native input builder. A current CANN 9.3.0 Eager mixed matrix
+  returns all three requests successfully. The fresh native and RLT T=1
+  chunked-long outputs still require final verification, so the exact token gate
+  and ACLGraph long-context matrix remain open. W1-W7 scripts are prepared but
+  performance collection starts after that gate is green.

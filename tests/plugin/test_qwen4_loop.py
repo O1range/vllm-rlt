@@ -59,15 +59,9 @@ def test_qwen4_full_forward_prompt_tail_admits_decode(monkeypatch, scheduler_fac
     assert first.spans[0].prefill and not first.spans[0].sample
     complete(scheduler, first)
 
-    tail_prefix = scheduler.schedule()
-    assert tail_prefix.op.value == "core"
-    assert tail_prefix.spans[0].prefill and not tail_prefix.spans[0].sample
-    complete(scheduler, tail_prefix)
-
     tail = scheduler.schedule()
     assert tail.op.value == "core"
     assert tail.spans[0].prefill and tail.spans[0].sample
-    assert tail.spans[0].token_count == 1
     complete(scheduler, tail)
 
     decode = scheduler.schedule()
