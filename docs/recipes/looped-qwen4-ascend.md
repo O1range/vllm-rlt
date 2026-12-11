@@ -192,5 +192,15 @@ its stateful GDN updates occur across separate physical forwards. Dynamic loop
 requests remain rejected while the scheduler uses the collapsed fixed-loop
 layout.
 
-- Independent HuggingFace/reference logit dumps, ACLGraph, async scheduling,
-  and W1-W7 benchmark results remain pending.
+- The CANN 9.3.0 container has been validated with `enforce_eager=False`,
+  `async_scheduling=True`, native `FULL_AND_PIECEWISE` ACLGraph capture, and
+  active ACLGraph replay. The native GDN, QSA, LightningIndexerV2, GBSA, and
+  BLNHC paths are visible in the worker logs.
+- The native Eager long-context control completes the 2212-token chunked
+  prompt and four-request concurrent matrix. The RLT T=1 failure was traced to
+  the final prompt chunk being marked as sampled even though Ascend omits its
+  logits row. The scheduler now suppresses that prompt-tail sample in the
+  collapsed full-forward layout.
+- The final post-fix T=1 container rerun and the ACLGraph long-context matrix
+  remain pending when the reserved NPU pair is unavailable. W1-W7 scripts are
+  prepared but performance collection starts after that gate is green.
