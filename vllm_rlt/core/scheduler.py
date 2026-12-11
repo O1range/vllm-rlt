@@ -100,6 +100,14 @@ class LoopScheduler(SchedulerInterface):
             self.max_num_scheduled_tokens,
             getattr(config, "long_prefill_token_threshold", 0) or self.max_num_scheduled_tokens,
         )
+        cache_alignment = getattr(kv_cache_config, "cache_hit_alignment_tokens", None)
+        self.prefill_alignment = (
+            cache_alignment
+            if self.layout.full_forward
+            and isinstance(cache_alignment, int)
+            and cache_alignment > self.prefill_chunk_size
+            else None
+        )
         self.prefill_window = options.prefill_window or (
             2 * self.max_num_scheduled_tokens * self.layout.num_loops
         )
@@ -701,6 +709,11 @@ class LoopScheduler(SchedulerInterface):
         num_tokens = min(available, self.max_num_scheduled_tokens)
         if prefill:
             num_tokens = min(num_tokens, self.prefill_chunk_size, prefill_capacity)
+            if self.prefill_alignment:
+                num_tokens = min(
+                    num_tokens,
+                    self.prefill_alignment - (start % self.prefill_alignment),
+                )
         if num_tokens <= 0:
             return None
         ready_since_dispatch = (
