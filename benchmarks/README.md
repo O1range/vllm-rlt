@@ -64,6 +64,28 @@ for workload in W1 W2 W3 W4 W5 W6 W7; do
 done
 ```
 
+For Qwen4 on Ascend, keep the same W1-W7 client workloads and set the
+server alias and tokenizer mode explicitly. Use `max_model_len` large enough
+for W3/W4 prompt plus output budgets, and keep the ACLGraph and async settings
+identical across all three server runs.
+
+```bash
+export RLT_BENCH_MODEL_NAME=qwen4
+export RLT_BENCH_TOKENIZER=/data/disk/lh/models/Qwen4-35B-A3B
+export RLT_BENCH_TOKENIZER_MODE=auto
+export RLT_BENCH_OUTPUT=bench-results/qwen4-t1
+for workload in W1 W2 W3 W4 W5 W6 W7; do
+  bash benchmarks/run-serving.sh "$workload" native http://localhost:8000 \
+    /data/disk/lh/models/Qwen4-35B-A3B
+done
+```
+
+Run the same command with separate output directories for RLT T=1 and RLT
+T=3. The saved detailed JSON contains per-request TTFT and TPOT values, while
+the summary contains output throughput and request counts. Report P50/P95
+from each raw repetition and retain all three repetitions before taking a
+median across runs.
+
 The client performs eight warmups and saves three detailed JSON
 repetitions per workload and arm under `bench-results/`. Review
 failures, actual lengths, latency distributions, and variability

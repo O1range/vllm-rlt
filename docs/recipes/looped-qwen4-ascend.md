@@ -45,6 +45,33 @@ serving. The NNAL installer rejects the host's CANN ownership metadata, so the
 ATB package is extracted into a user-owned directory and its environment is
 sourced directly.
 
+### Persistent compilation cache
+
+The CANN 9.3.0 image compiles the Qwen4 custom operators, Triton kernels, and
+the vLLM-Ascend ACLGraph on first startup. Keep these artifacts across
+container restarts by mounting a host-owned cache directory and exporting the
+following paths inside the container.
+
+```bash
+export QWEN4_CACHE=/data/disk/lh/rlt-cache/qwen4-cann930
+mkdir -p "$QWEN4_CACHE"
+
+export VLLM_CACHE_ROOT=/cache/vllm
+export TRITON_HOME=/cache/triton-home
+export TRITON_CACHE_DIR=/cache/triton
+export TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor
+export ASCEND_WORK_PATH=/cache/ascend/work
+export ASCEND_CACHE_PATH=/cache/ascend/cache
+export VLLM_ASCEND_BUILD_CACHE_DIR=/cache/vllm-ascend/csrc-build-cache
+```
+
+Add `-v "$QWEN4_CACHE":/cache` to the Docker command. vLLM stores
+`torch_compile_cache` and AOT artifacts below `VLLM_CACHE_ROOT`. CANN stores
+runtime compilation artifacts below `ASCEND_CACHE_PATH`, while
+`VLLM_ASCEND_BUILD_CACHE_DIR` covers the vLLM-Ascend custom C++ build cache.
+The same cache must be used with the same container software, model, SOC
+version, and tensor-parallel configuration.
+
 ## Stage 1 registration smoke test
 
 ```bash
@@ -85,8 +112,16 @@ docker run --rm --name rlt-looped-qwen4-cann930 --privileged --shm-size=128g \
   -v /usr/local/sbin/npu-smi:/usr/local/sbin/npu-smi:ro \
   -v "$MODEL":/models/Qwen4-35B-A3B:ro \
   -v "$(dirname "$LOOP_ADAPTER")":/models/Looped-Qwen4-35B-A3B:ro \
+  -v "$QWEN4_CACHE":/cache \
   -v "$PWD":/workspace/vllm-rlt \
   -e ASCEND_RT_VISIBLE_DEVICES=4,5 \
+  -e VLLM_CACHE_ROOT=/cache/vllm \
+  -e TRITON_HOME=/cache/triton-home \
+  -e TRITON_CACHE_DIR=/cache/triton \
+  -e TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor \
+  -e ASCEND_WORK_PATH=/cache/ascend/work \
+  -e ASCEND_CACHE_PATH=/cache/ascend/cache \
+  -e VLLM_ASCEND_BUILD_CACHE_DIR=/cache/vllm-ascend/csrc-build-cache \
   -e SOC_VERSION=ascend910b3 \
   -e VLLM_ENGINE_READY_TIMEOUT_S=1800 \
   -e VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS=3000 \

@@ -49,9 +49,7 @@ from vllm_rlt.worker.speculative import (
 logger = init_logger("vllm.rlt.loop_model_runner")
 
 
-ExecutionGroupKey: TypeAlias = (
-    tuple[int, bool, bool] | tuple[int, bool, bool, bool] | int | str
-)
+ExecutionGroupKey: TypeAlias = tuple[int, bool, bool] | int | str
 ForwardResult: TypeAlias = ModelRunnerOutput | IntermediateTensors | None
 
 
@@ -337,11 +335,6 @@ class LoopModelRunner(GPUModelRunner):
             raise RuntimeError("a loop completion is still waiting to be collected")
 
         core_samples = op is LoopOp.CORE and getattr(self.model, "rlt_core_samples", False)
-        full_forward_core = (
-            op is LoopOp.CORE
-            and self._full_forward_layout
-            and any(span.sample for span in scheduler_output.spans)
-        )
         manual_coda = op is LoopOp.CODA and any(
             span.draft_coda or span.verifies_block for span in scheduler_output.spans
         )
@@ -458,7 +451,12 @@ class LoopModelRunner(GPUModelRunner):
             ):
                 store_block_drafts(self, step.ordered_spans)
                 continue
-            if manual_coda or full_forward_core or (
+            group_full_forward_core = (
+                op is LoopOp.CORE
+                and self._full_forward_layout
+                and any(span.sample for span in spans)
+            )
+            if manual_coda or group_full_forward_core or (
                 core_samples and (any(span.last_core for span in spans) or step.exit_depths)
             ):
                 context = loop_execution.set(step)
@@ -548,25 +546,7 @@ class LoopModelRunner(GPUModelRunner):
             elif merge_block_l1 and span in block_l1:
                 key = "block_l1"
             elif op is LoopOp.CORE:
-                loop_model = getattr(self.model, "language_model", self.model)
-                loop_model = getattr(loop_model, "model", loop_model)
-                full_forward_passes = int(
-                    getattr(getattr(loop_model, "loop_cfg", None), "num_passes", 1)
-                )
-                if self._full_forward_layout and full_forward_passes > 1:
-                    # A collapsed Qwen4 forward still has prefill and decode
-                    # rows with different sampling contracts. Keep them in
-                    # separate physical batches so a prompt chunk cannot
-                    # consume or clear the decode sampling state of another
-                    # request in the same CORE receipt.
-                    key = (
-                        span.depth,
-                        span.last_core and not merge_core,
-                        span.propose_draft,
-                        span.prefill,
-                    )
-                else:
-                    key = span.depth, span.last_core and not merge_core, span.propose_draft
+                key = span.depth, span.last_core and not merge_core, span.propose_draft
             elif op is LoopOp.CODA and span.draft_coda and span.block_start is not None:
                 key = "block_draft"
             elif op is LoopOp.CODA and span.verifies_block:

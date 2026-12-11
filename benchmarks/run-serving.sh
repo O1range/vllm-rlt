@@ -13,6 +13,9 @@ checkpoint=$4
 depth=${5:-2}
 corpus=${RLT_SHAREGPT_PATH:-}
 output_dir=${RLT_BENCH_OUTPUT:-bench-results}
+model_name=${RLT_BENCH_MODEL_NAME:-inkling}
+tokenizer=${RLT_BENCH_TOKENIZER:-$checkpoint}
+tokenizer_mode=${RLT_BENCH_TOKENIZER_MODE:-inkling}
 
 case "$workload" in
   W1) prompt=128; output=128; concurrency=1; requests=64 ;;
@@ -56,8 +59,8 @@ fi
 mkdir -p "$output_dir"
 for repetition in 1 2 3; do
   vllm bench serve --backend openai --base-url "$url" --endpoint /v1/completions \
-    --model "$checkpoint" --tokenizer "$checkpoint" --tokenizer-mode inkling \
-    --served-model-name inkling --seed 0 --temperature 0 --num-warmups 8 \
+    --model "$model_name" --tokenizer "$tokenizer" --tokenizer-mode "$tokenizer_mode" \
+    --served-model-name "$model_name" --seed 0 --temperature 0 --num-warmups 8 \
     --max-concurrency "$concurrency" --request-rate inf --num-prompts "$requests" \
     --percentile-metrics ttft,tpot,itl --metric-percentiles 50,95,99 \
     --save-result --save-detailed --result-dir "$output_dir" \

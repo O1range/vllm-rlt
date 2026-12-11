@@ -934,6 +934,17 @@ class LoopScheduler(SchedulerInterface):
         if count < 1:
             return None
         prefill = start < request.num_prompt_tokens or not state.known_to_worker
+        # Reaching the end of the prompt advances KV state. It does not
+        # produce a completion token, even when ``request.num_tokens`` ends at
+        # the same position. The NPU mixed prefill/decode input builder omits
+        # a logits row for this prompt-tail span, so marking it as sampled
+        # leaves the scheduler waiting for a token that cannot exist.
+        if self.layout.full_forward:
+            produces_token = produces_token or (
+                not prefill and start + count == request.num_tokens
+            )
+        else:
+            produces_token = produces_token or start + count == request.num_tokens
         params = request.loop_params
         depth_limit = self.layout.num_loops
         adaptive = False
@@ -962,7 +973,7 @@ class LoopScheduler(SchedulerInterface):
             count,
             depth_limit,
             prefill,
-            produces_token or start + count == request.num_tokens,
+            produces_token,
             adaptive,
             self.layout.first_op,
             input_token=input_token,
