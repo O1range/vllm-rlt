@@ -187,13 +187,14 @@ Mamba state path without issuing empty Core/Coda receipts. The mode is selected
 automatically by both `vllm-rlt serve` and offline `LLM(...)` on NPU. Set
 `VLLM_LOOPED_ASCEND_PHYSICAL_STAGED=1` only to run the experimental split path.
 
-With `T=1`, the native-state path is greedy-identical to the native
-vLLM-Ascend server. At `T=3`, zero-adapter recurrence and the real adapter can
-change the continuation while preserving finite, coherent logits. The split
-path is kept for comparison and currently fails the T=1 identity check because
-its stateful GDN updates occur across separate physical forwards. Dynamic loop
-requests remain rejected while the scheduler uses the collapsed fixed-loop
-layout.
+Single-request `T=1` checks are greedy-identical to the native vLLM-Ascend
+server. At `T=3`, zero-adapter recurrence and the real adapter can change the
+continuation while preserving finite, coherent logits. The split path is kept
+for comparison and currently fails the T=1 identity check because its
+stateful GDN updates occur across separate physical forwards. Mixed-batch
+`T=1` exact identity remains an open gate after the current prompt-tail fix.
+Dynamic loop requests remain rejected while the scheduler uses the collapsed
+fixed-loop layout.
 
 - The CANN 9.3.0 container has been validated with `enforce_eager=False`,
   `async_scheduling=True`, native `FULL_AND_PIECEWISE` ACLGraph capture, and
