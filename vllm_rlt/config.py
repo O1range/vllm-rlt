@@ -1,5 +1,6 @@
 """Resolve public RLT settings and internal execution defaults."""
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
@@ -34,7 +35,13 @@ class LoopRuntimeConfig:
 
     @classmethod
     def from_additional_config(cls, config: Mapping[str, object] | None) -> "LoopRuntimeConfig":
-        trace_steps = self_speculation = False
+        trace_steps = os.environ.get("VLLM_RLT_TRACE_STEPS", "").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+        self_speculation = False
         speculative_tokens = 1
         pd_config = PDConfig.from_additional_config(config)
         for key, value in (config or {}).items():
