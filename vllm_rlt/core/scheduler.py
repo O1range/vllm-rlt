@@ -12,7 +12,13 @@ from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.outputs import RequestError
-from vllm.v1.core.kv_cache_utils import is_mamba_group
+try:
+    from vllm.v1.core.kv_cache_utils import is_mamba_group
+except ImportError:
+    def is_mamba_group(group: object) -> bool:
+        """Support vLLM releases that expose no KV-group helper."""
+        spec = getattr(group, "kv_cache_spec", None)
+        return type(spec).__name__ == "MambaSpec"
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
 from vllm.v1.core.sched.output import (
     IterationDetails,
@@ -108,9 +114,13 @@ class LoopScheduler(SchedulerInterface):
             and cache_alignment > self.prefill_chunk_size
             else None
         )
-        self.prefill_window = options.prefill_window or (
-            2 * self.max_num_scheduled_tokens * self.layout.num_loops
-        )
+        default_prefill_window = 2 * self.max_num_scheduled_tokens * self.layout.num_loops
+        if self.layout.full_forward:
+            # A collapsed Ascend forward keeps the whole request state in one
+            # physical pass.  A window smaller than one long request can leave
+            # a queued prompt permanently blocked after a mixed batch drains.
+            default_prefill_window = max(default_prefill_window, self.max_model_len)
+        self.prefill_window = options.prefill_window or default_prefill_window
         if self.prefill_window < self.prefill_chunk_size * self.layout.num_loops:
             raise ValueError("RLT prefill window must fit a full chunk through all CORE rounds")
         self._prefill_window_blocked = False

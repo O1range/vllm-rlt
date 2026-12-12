@@ -15,7 +15,11 @@ def scheduler_config_factory():
     pytest.importorskip("vllm")
     from vllm.config.compilation import CUDAGraphMode
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, SlidingWindowManager
-    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
+    from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
+    try:
+        from vllm.v1.kv_cache_interface import KVCacheGroup
+    except ImportError:
+        from vllm.v1.kv_cache_interface import KVCacheGroupSpec as KVCacheGroup
 
     def make(
         async_scheduling=False,
@@ -86,11 +90,19 @@ def scheduler_config_factory():
         spec = AttentionSpec(
             block_size=block_size, num_kv_heads=1, head_size=64, dtype=torch.float16
         )
-        groups = [KVCacheGroup.from_layers({"test": FullAttentionManager.layer_config(spec)})]
+        def make_group(layers):
+            if hasattr(KVCacheGroup, "from_layers"):
+                return KVCacheGroup.from_layers(layers)
+            layer_names = list(layers)
+            if len(layer_names) != 1:
+                raise ValueError("test fixture expects one layer per KV cache group")
+            return KVCacheGroup(layer_names, layers[layer_names[0]])
+
+        groups = [make_group({"test": FullAttentionManager.layer_config(spec)})]
         if sliding_window is not None:
             window_spec = replace(spec, block_size=sliding_window_block_size or block_size)
             groups.append(
-                KVCacheGroup.from_layers(
+                make_group(
                     {
                         "window": SlidingWindowManager.layer_config(
                             window_spec, sliding_window=sliding_window
