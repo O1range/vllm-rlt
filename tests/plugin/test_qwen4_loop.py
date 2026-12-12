@@ -69,6 +69,35 @@ def test_qwen4_full_forward_prompt_tail_admits_decode(monkeypatch, scheduler_fac
     assert not decode.spans[0].prefill and decode.spans[0].sample
 
 
+def test_qwen4_full_forward_prefill_honors_cache_alignment(monkeypatch, scheduler_factory):
+    import vllm_rlt.core.loop_types as loop_types
+
+    monkeypatch.setattr(loop_types, "_current_platform", SimpleNamespace(device_type="npu"))
+    monkeypatch.delenv("VLLM_LOOPED_ASCEND_PHYSICAL_STAGED", raising=False)
+    text = SimpleNamespace(model_type="qwen4_moe_text", num_hidden_layers=40)
+    scheduler = scheduler_factory(
+        text_config=text,
+        max_num_batched_tokens=512,
+        max_model_len=4096,
+        num_kv_blocks=1024,
+        cache_hit_alignment_tokens=1152,
+    )
+    requested = request("qwen", prompt=list(range(2212)), max_tokens=1)
+    scheduler.add_request(requested)
+
+    chunks = []
+    for _ in range(6):
+        plan = scheduler.schedule()
+        assert plan.spans
+        assert len(plan.spans) == 1
+        span = plan.spans[0]
+        chunks.append(span.token_count)
+        complete(scheduler, plan)
+
+    assert chunks == [512, 512, 128, 512, 512, 36]
+    assert scheduler.get_num_unfinished_requests() == 0
+
+
 def test_looped_qwen4_adapter_metadata_matches_model_geometry():
     metadata_path = Path("/data/disk/lh/models/Looped-Qwen4-35B-A3B/ckpt_best_alesha_v3.json")
     if not metadata_path.is_file():

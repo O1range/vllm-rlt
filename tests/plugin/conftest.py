@@ -37,6 +37,7 @@ def scheduler_config_factory():
         block_size=4,
         sliding_window_block_size=None,
         num_loops=3,
+        cache_hit_alignment_tokens=None,
     ):
         if text_config is not None and ouro:
             raise ValueError("pass either text_config or ouro=True")
@@ -97,7 +98,13 @@ def scheduler_config_factory():
                     }
                 )
             )
-        return config, KVCacheConfig(num_kv_blocks, [], groups)
+        kv_cache_config = KVCacheConfig(num_kv_blocks, [], groups)
+        if cache_hit_alignment_tokens is not None:
+            kv_cache_config = replace(
+                kv_cache_config,
+                cache_hit_alignment_tokens=cache_hit_alignment_tokens,
+            )
+        return config, kv_cache_config
 
     return make
 
@@ -134,6 +141,7 @@ def scheduler_factory(scheduler_config_factory):
         sliding_window_block_size=None,
         num_loops=3,
         collect_stats=False,
+        cache_hit_alignment_tokens=None,
     ):
         config, kv_cache_config = scheduler_config_factory(
             async_scheduling=async_scheduling,
@@ -154,6 +162,7 @@ def scheduler_factory(scheduler_config_factory):
             block_size=block_size,
             sliding_window_block_size=sliding_window_block_size,
             num_loops=num_loops,
+            cache_hit_alignment_tokens=cache_hit_alignment_tokens,
         )
         block_sizes = (group.block_size for group in kv_cache_config.kv_cache_groups)
         scheduler_cls = LoopAsyncScheduler if async_scheduling else LoopScheduler
