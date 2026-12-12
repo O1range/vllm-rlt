@@ -255,9 +255,43 @@ class LoopScheduler(SchedulerInterface):
             raise VLLMValidationError("rlt one-token self-speculation currently requires greedy")
 
     def schedule(self, throttle_prefills: bool = False) -> LoopSchedulerOutput:
+        # vLLM clears per-dispatch Mamba prefix state before admitting new work.
+        # The loop scheduler owns the same managers and must preserve that
+        # boundary so a completed prompt can be reused by a later request.
+        self._kv_cache_manager.new_step_starts()
         capacity = self._prefill_capacity()
         ready = self._collect_ready_work(throttle_prefills, capacity)
         selected, selected_op = self._select_and_reserve_batch(ready, capacity, throttle_prefills)
+
+        if self.trace_steps:
+            state_summary = []
+            for state in self._request_states.values():
+                request = state.request
+                state_summary.append(
+                    f"{request.request_id}:status={request.status.name}"
+                    f",computed={request.num_computed_tokens}"
+                    f",spans={len(state.spans)}"
+                    f",in_flight={state.num_in_flight_spans}"
+                    f",prefill={sum(work.prefill for work in state.spans.values())}"
+                )
+            ready_summary = [
+                f"{item.request_id}:{item.op.name}/{item.token_count}"
+                for item in ready
+            ]
+            selected_summary = [
+                f"{state.request.request_id}:{selected_op.name}/{span.token_count}"
+                for state, span in selected
+            ] if selected_op is not None else []
+            logger.info(
+                "rlt schedule capacity=%d prefill_blocked=%s active_prefill=%d "
+                "ready=%s selected=%s states=%s",
+                capacity,
+                self._prefill_window_blocked,
+                self._num_active_prefill_spans,
+                ready_summary,
+                selected_summary,
+                state_summary,
+            )
 
         output = LoopSchedulerOutput.make_empty()
         output.op = selected_op
@@ -570,8 +604,23 @@ class LoopScheduler(SchedulerInterface):
                 checkpoint = (
                     EntryCheckpoint.capture(self._kv_cache_manager, state) if conditional else None
                 )
-                work = self._reserve_span(state, item.token_count, [], allow_preemption=False)
+                work = self._reserve_span(
+                    state,
+                    item.token_count,
+                    [],
+                    allow_preemption=False,
+                    has_scheduled_reqs=bool(actual),
+                )
                 if work is None:
+                    if self.trace_steps:
+                        logger.info(
+                            "rlt reserve failed request=%s op=%s tokens=%d status=%s computed=%d",
+                            item.request_id,
+                            item.op.name,
+                            item.token_count,
+                            state.request.status.name,
+                            state.request.num_computed_tokens,
+                        )
                     failed[item.request_id] = item
                     discard_failed_entry(self._kv_cache_manager, state)
                     if (
@@ -597,6 +646,13 @@ class LoopScheduler(SchedulerInterface):
             actual.append(item)
         changed = undo or len(actual) != len(candidate.batch_work)
         if not actual or (changed and not builder.is_candidate_valid(op, candidate, actual)):
+            if self.trace_steps and not actual:
+                logger.info(
+                    "rlt candidate empty op=%s requested=%s failed=%s",
+                    op.name,
+                    [item.request_id for item in candidate.batch_work],
+                    list(failed),
+                )
             for checkpoint, work in reversed(undo):
                 checkpoint.rollback(self._kv_cache_manager, work)
                 self._num_active_prefill_spans -= work.prefill
@@ -1003,6 +1059,7 @@ class LoopScheduler(SchedulerInterface):
         selected: Sequence[tuple[_RequestState, LoopSpan]],
         *,
         allow_preemption: bool = True,
+        has_scheduled_reqs: bool | None = None,
     ) -> _SpanProgress | None:
         request = state.request
         start = request.num_computed_tokens
@@ -1031,12 +1088,30 @@ class LoopScheduler(SchedulerInterface):
         ):
             blocks: KVCacheBlocks | None = kv.empty_kv_cache_blocks
         else:
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv,
+                request,
+                reserve,
+                hit_blocks,
+                hit_count,
+                has_scheduled_reqs=bool(selected)
+                if has_scheduled_reqs is None
+                else has_scheduled_reqs,
+            )
         if blocks is None and block is not None:
             # Speculative positions are optional. Keep decode moving under KV pressure.
             reserve -= block.token_count - count
             work.speculative_block = None
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv,
+                request,
+                reserve,
+                hit_blocks,
+                hit_count,
+                has_scheduled_reqs=bool(selected)
+                if has_scheduled_reqs is None
+                else has_scheduled_reqs,
+            )
         if (
             blocks is None
             and allow_preemption
@@ -1044,7 +1119,16 @@ class LoopScheduler(SchedulerInterface):
             and request.status == RequestStatus.RUNNING
             and self._try_preempt_for_kv(state, selected)
         ):
-            blocks = reserve_slots(kv, request, reserve, hit_blocks, hit_count)
+            blocks = reserve_slots(
+                kv,
+                request,
+                reserve,
+                hit_blocks,
+                hit_count,
+                has_scheduled_reqs=bool(selected)
+                if has_scheduled_reqs is None
+                else has_scheduled_reqs,
+            )
         if blocks is None:
             return None
 
