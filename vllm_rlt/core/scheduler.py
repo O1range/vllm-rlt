@@ -6,6 +6,7 @@ from collections import defaultdict
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
+import os
 from typing import TYPE_CHECKING, cast
 
 from vllm.exceptions import VLLMValidationError
@@ -124,6 +125,11 @@ class LoopScheduler(SchedulerInterface):
         if self.prefill_window < self.prefill_chunk_size * self.layout.num_loops:
             raise ValueError("RLT prefill window must fit a full chunk through all CORE rounds")
         self._prefill_window_blocked = False
+        self._serialize_full_forward_adapter = bool(
+            self.layout.full_forward
+            and config.async_scheduling
+            and os.environ.get("VLLM_LOOPED_CKPT", "").strip()
+        )
         self._priority_policy = getattr(config, "policy", "fcfs") == "priority"
         self.self_speculation = options.self_speculation
         self.speculative_tokens = options.speculative_tokens
@@ -782,7 +788,10 @@ class LoopScheduler(SchedulerInterface):
         # Candidates are collected before any KV reservation or preemption.
         if not waiting:
             return
-        available = max(0, self.max_num_active_seqs - num_running)
+        active_limit = (
+            1 if self._serialize_full_forward_adapter else self.max_num_active_seqs
+        )
+        available = max(0, active_limit - num_running)
         if self._pause_state == PauseState.PAUSED_NEW or (throttle_prefills and num_running):
             available = 0
         if len(waiting) > available:
