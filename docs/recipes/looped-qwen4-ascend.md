@@ -5,13 +5,17 @@ for `sliderforthewin/Looped-Qwen4-35B-A3B` on vLLM-Ascend. The adapter uses
 Prelude layers `0..11`, Core layers `12..27`, and Coda layers `28..39` with
 three fixed Core passes by default.
 
-## Local artifacts
+## Artifacts
 
 The base checkpoint and recurrence adapter are stored outside the repository.
 
 ```bash
-export MODEL=/data/disk/lh/models/Qwen4-35B-A3B
-export LOOP_ADAPTER=/data/disk/lh/models/Looped-Qwen4-35B-A3B/ckpt_best_alesha_v3.safetensors
+export REPO_ROOT=/path/to/vllm-rlt
+export MODEL=/path/to/models/Qwen4-35B-A3B
+export LOOP_ADAPTER=/path/to/models/Looped-Qwen4-35B-A3B/ckpt_best_alesha_v3.safetensors
+export QWEN4_CACHE=/path/to/cache/qwen4-cann930
+export CANN_ROOT=/usr/local/Ascend/cann-8.5.2
+export ATB_ROOT=/path/to/atb-extract/atb
 ```
 
 The adapter metadata has `core_start=12`, `core_end=28`, `num_passes=3`, and
@@ -53,7 +57,6 @@ container restarts by mounting a host-owned cache directory and exporting the
 following paths inside the container.
 
 ```bash
-export QWEN4_CACHE=/data/disk/lh/rlt-cache/qwen4-cann930
 mkdir -p "$QWEN4_CACHE"
 
 export VLLM_CACHE_ROOT=/cache/vllm
@@ -77,10 +80,10 @@ PyTorch C++ extensions such as LightningIndexer in the same persistent volume.
 ## Stage 1 registration smoke test
 
 ```bash
-source /data/disk/lh/conda_env.sh
+source /path/to/conda_env.sh
 conda activate rlt-qwen4-ascend210
-source /usr/local/Ascend/cann-8.5.2/set_env.sh
-source /data/disk/lh/ascend/atb-extract-20261208/atb/set_env.sh
+source "$CANN_ROOT/set_env.sh"
+source "$ATB_ROOT/set_env.sh"
 export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:${LD_LIBRARY_PATH:-}"
 export SOC_VERSION=ascend910b3
 export ASCEND_HOME_PATH=/usr/local/Ascend/cann-8.5.2
@@ -91,7 +94,9 @@ plugin.register()
 
 from vllm.transformers_utils.config import get_config
 
-config = get_config("/data/disk/lh/models/Qwen4-35B-A3B", trust_remote_code=True)
+import os
+
+config = get_config(os.environ["MODEL"], trust_remote_code=True)
 print(type(config).__name__, config.model_type, config.text_config.model_type)
 PY
 ```
@@ -115,7 +120,7 @@ docker run --rm --name rlt-looped-qwen4-cann930 --privileged --shm-size=128g \
   -v "$MODEL":/models/Qwen4-35B-A3B:ro \
   -v "$(dirname "$LOOP_ADAPTER")":/models/Looped-Qwen4-35B-A3B:ro \
   -v "$QWEN4_CACHE":/cache \
-  -v "$PWD":/workspace/vllm-rlt \
+  -v "$REPO_ROOT":/workspace/vllm-rlt \
   -e ASCEND_RT_VISIBLE_DEVICES=4,5 \
   -e VLLM_CACHE_ROOT=/cache/vllm \
   -e TRITON_HOME=/cache/triton-home \
@@ -156,6 +161,55 @@ The native router operators in the container were also called directly with
 BF16 inputs. `torch.mm(..., out_dtype=torch.float32)` returned an FP32 tensor,
 and `npu_moe_gating_top_k(..., renorm=1)` returned the expected top-k tensors.
 
+## RFC #236 validation record
+
+The following results were collected on 2026-12-12 with two idle 910B3
+devices, TP2, `max-model-len=4096`, `max-num-batched-tokens=512`, and
+`max-num-seqs=8`. Raw JSON and server logs are kept under
+`artifacts/ascend-qwen4-rfc236-20261212/`.
+
+| Gate | Mode | Serial | Concurrency 4 | Result |
+| --- | --- | --- | --- | --- |
+| Stage 2 | RLT T=3, Eager, real adapter | `stage2-t3-eager-final/serial.json` | `stage2-t3-eager-final/concurrency4-window4096.json` | pass, 3/3 HTTP 200, 64 tokens each |
+| Stage 3 | native vLLM-Ascend, ACLGraph | `stage3-native-vllmgen/serial.json` | `stage3-native-vllmgen/concurrency4.json` | pass, replay active |
+| Stage 3 | RLT T=1, ACLGraph | `stage3-rlt-t1-acl-final/serial.json` | `stage3-rlt-t1-acl-syncsched/concurrency4.json` | pass, replay active |
+| Stage 3 | RLT T=3, real adapter, ACLGraph | `stage3-rlt-t3-acl/serial.json` | `stage3-rlt-t3-acl/concurrency4-final.json` | pass, replay active |
+
+All matrix rows were finite and replacement-free. The `chunked_long` rows
+answered the 17-squared question with `289`. Native logs contain
+`CUDAGraphMode.FULL_AND_PIECEWISE` and `ACL graph replay is active`.
+
+The ACLGraph command uses the same flags for native and RLT. RLT keeps the
+engine-level async switch enabled and selects the stable scheduler explicitly.
+
+```bash
+vllm-rlt serve "$MODEL" --served-model-name qwen4 \
+  --trust-remote-code --language-model-only --dtype bfloat16 \
+  --tensor-parallel-size 2 --generation-config vllm \
+  --scheduler-cls vllm_rlt.core.scheduler.LoopScheduler \
+  --max-model-len 4096 --max-num-batched-tokens 512 --max-num-seqs 8
+
+python benchmarks/qwen4_ascend_matrix.py --base-url http://127.0.0.1:8000 \
+  --model qwen4 --concurrency 1 --output artifacts/qwen4-serial.json
+python benchmarks/qwen4_ascend_matrix.py --base-url http://127.0.0.1:8000 \
+  --model qwen4 --concurrency 4 --output artifacts/qwen4-concurrency4.json
+```
+
+The ACLGraph mixed-batch path with a real adapter left one request waiting
+after two requests completed. The scheduler now admits one request at a time
+when `VLLM_LOOPED_CKPT` is set on Ascend full-forward runs with
+`async_scheduling=True`. HTTP concurrency remains supported, while adapter
+requests are queued. T=1 does not use this restriction. Explicit
+`LoopScheduler` is used for the ACLGraph recipe because the experimental
+`LoopAsyncScheduler` has the same waiting symptom on collapsed full-forward.
+
+Stage 4 W1-W7 fixed-loop performance collection was not completed in this
+validation window. The required three arms and three repetitions per workload
+need a long-running server session, and W3/W4 also need a model length above
+4096 to fit the 4096-token prompt plus 128 generated tokens. No throughput or
+TTFT/TPOT values are reported until those workloads are run with the agreed
+shape and a pinned ShareGPT file.
+
 ## Current validation status
 
 - Plugin registration, release-vLLM Qwen4 config conversion, loop geometry, and
@@ -191,8 +245,9 @@ Single-request `T=1` checks are greedy-identical to the native vLLM-Ascend
 server. At `T=3`, zero-adapter recurrence and the real adapter can change the
 continuation while preserving finite, coherent logits. The split path is kept
 for comparison and currently fails the T=1 identity check because its
-stateful GDN updates occur across separate physical forwards. Mixed-batch
-`T=1` exact identity remains an open gate after the current prompt-tail fix.
+stateful GDN updates occur across separate physical forwards. Mixed-batch T=1
+outputs are finite and replacement-free in the ACLGraph matrix. Compare the
+saved JSON rows with the native control before claiming exact token identity.
 Dynamic loop requests remain rejected while the scheduler uses the collapsed
 fixed-loop layout.
 
@@ -200,13 +255,6 @@ fixed-loop layout.
   `async_scheduling=True`, native `FULL_AND_PIECEWISE` ACLGraph capture, and
   active ACLGraph replay. The native GDN, QSA, LightningIndexerV2, GBSA, and
   BLNHC paths are visible in the worker logs.
-- The native Eager long-context control completes the 2212-token chunked
-  prompt and four-request concurrent matrix. The RLT T=1 failure was traced to
-  the final prompt chunk being submitted with a stale worker cursor, which makes
-  Ascend suppress its logits row. The collapsed RLT path now advances the worker
-  cursor before input preparation and routes all collapsed rows through
-  vLLM-Ascend's native input builder. A current CANN 9.3.0 Eager mixed matrix
-  returns all three requests successfully. The fresh native and RLT T=1
-  chunked-long outputs still require final verification, so the exact token gate
-  and ACLGraph long-context matrix remain open. W1-W7 scripts are prepared but
-  performance collection starts after that gate is green.
+- The native and RLT ACLGraph long-context matrices now return all three
+  requests successfully. The aligned prefill chunks for the 2212-token prompt
+  are `512, 512, 128, 512, 512, 36`.
