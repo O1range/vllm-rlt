@@ -172,7 +172,7 @@ devices, TP2, `max-model-len=4096`, `max-num-batched-tokens=512`, and
 | --- | --- | --- | --- | --- |
 | Stage 2 | RLT T=3, Eager, real adapter | `stage2-t3-eager-final/serial.json` | `stage2-t3-eager-final/concurrency4-window4096.json` | pass, 3/3 HTTP 200, 64 tokens each |
 | Stage 3 | native vLLM-Ascend, ACLGraph | `stage3-native-vllmgen/serial.json` | `stage3-native-vllmgen/concurrency4.json` | pass, replay active |
-| Stage 3 | RLT T=1, ACLGraph | `stage3-rlt-t1-acl-final/serial.json` | `stage3-rlt-t1-acl-syncsched/concurrency4.json` | pass, replay active |
+| Stage 3 | RLT T=1, ACLGraph | `stage3-rlt-t1-acl-final/serial.json` | `stage3-rlt-t1-acl-syncsched/concurrency4.json` | transport pass, exact token gate open |
 | Stage 3 | RLT T=3, real adapter, ACLGraph | `stage3-rlt-t3-acl/serial.json` | `stage3-rlt-t3-acl/concurrency4-final.json` | pass, replay active |
 
 All matrix rows were finite and replacement-free. The `chunked_long` rows
@@ -246,8 +246,9 @@ server. At `T=3`, zero-adapter recurrence and the real adapter can change the
 continuation while preserving finite, coherent logits. The split path is kept
 for comparison and currently fails the T=1 identity check because its
 stateful GDN updates occur across separate physical forwards. Mixed-batch T=1
-outputs are finite and replacement-free in the ACLGraph matrix. Compare the
-saved JSON rows with the native control before claiming exact token identity.
+outputs are finite and replacement-free in the ACLGraph matrix, but the saved
+first-token/top-5 rows are not yet identical to the native control for
+`chunked_long`. Treat the exact token gate as open.
 Dynamic loop requests remain rejected while the scheduler uses the collapsed
 fixed-loop layout.
 
